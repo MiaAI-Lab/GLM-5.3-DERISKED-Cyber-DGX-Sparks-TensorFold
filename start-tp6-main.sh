@@ -8,7 +8,12 @@
 set -euo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
 # Six Sparks on a switch: every pair's ConnectX-7 ports share a RoCE subnet, NCCL reaches every rank directly.
-TP6_START=${TP6_START:-./start-tp6.sh}; FABRIC_DESC='a switch'  # ./start.sh (four Sparks) names itself here
+# A ring (FABRIC_EXPECT=ring, ./start-switchless.sh): four Sparks cabled in rank order without a switch, one subnet
+# per cable; NCCL runs its ring algorithm over per-rank graph files and the ranks across the ring are reached
+# through a neighbour (scripts/tp6.sh detect_links).
+TP6_START=${TP6_START:-./start-tp6.sh}
+FABRIC_EXPECT=${FABRIC_EXPECT:-mesh}
+if [[ "$FABRIC_EXPECT" == ring ]]; then FABRIC_DESC='a cabled ring without a switch'; else FABRIC_DESC='a switch'; fi  # ./start.sh (four Sparks) and ./start-switchless.sh name themselves here
 # MODEL_FORMAT k4 (the default), derisked and exlr8 are four-rank checkpoints: TP6_RANKS=4 is implied unless it is set (a start that
 # names its checkpoint through HF_CACHE_DIR or MODEL_DIR has no format and keeps TP6_RANKS as it gives it)
 if [[ -z "${TP6_RANKS:-}" ]]; then
@@ -445,7 +450,7 @@ startup_report() {
 
 finish_start() {
   if [[ "$DRY_RUN" == 1 ]]; then
-    log "Poll every 5 s for up to $WAIT_TIMEOUT s (rank 0 listens once all six ranks have loaded and agreed):"
+    log "Poll every 5 s for up to $WAIT_TIMEOUT s (rank 0 listens once all $TP ranks have loaded and agreed):"
     plan curl --fail --silent --max-time 5 "$URL/health"
     [[ -z "${TENSORFOLD_API_KEY:-}" ]] || log '  (requests below carry Authorization: Bearer from TENSORFOLD_API_KEY; not shown)'
     plan curl --fail --silent --max-time 10 "$URL/v1/models"
@@ -491,7 +496,7 @@ REQUEST=$(request_desc)   # the settings as asked; a running server is reused on
 step 1 'Check all six Sparks: Linux aarch64, Docker, the NVIDIA runtime, memory, disk and ports'
 if [[ "$DRY_RUN" == 1 ]]; then
   log '[I_DRY_RUN] Plan only: nothing is built, started, downloaded, sent or changed. The links below are probed read-only.'
-  log "Check Linux aarch64, docker group access and the NVIDIA runtime here and on the five workers over ssh; a GB10 on each;"
+  log "Check Linux aarch64, docker group access and the NVIDIA runtime here and on the $((TP - 1)) workers over ssh; a GB10 on each;"
   log "$MIN_AVAIL_GIB GiB available on each; disk for what is missing; port $PORT on $HOST and $NCCL_PORT-$((NCCL_PORT + 1)) here."
   if [[ "$MODE" == restart ]]; then DRY_RUN=1 "$REPO_ROOT/stop.sh"; fi
   tp6_probe_workers
@@ -578,7 +583,7 @@ fi
 
 check_weights_access
 
-step 2 "Build the TensorFold native image with $PATCH_COUNT engine patches for sm_$SM, and send it to the five workers"
+step 2 "Build the TensorFold native image with $PATCH_COUNT engine patches for sm_$SM, and send it to the $((TP - 1)) workers"
 prepare_image
 tp6_ship_image
 
@@ -587,7 +592,7 @@ prepare_weights
 model_overlay
 [[ "$EFFORT_AFTER_DOWNLOAD" == 0 ]] || effort_template
 
-step 4 'Find the links on the switch, and mount the weights on the workers'
+step 4 "Find the links on $FABRIC_DESC, and mount the weights on the workers"
 detect_links
 if [[ "$DRY_RUN" != 1 ]]; then
   fabric_status
@@ -599,7 +604,11 @@ if [[ "$DRY_RUN" != 1 ]]; then
 fi
 tp6_prepare_worker_weights
 
-step 5 "Start ranks 5, 4, 3, 2 and 1 on $(whost 5), $(whost 4), $(whost 3), $(whost 2) and $(whost 1), then rank 0 here"
+if (( TP == 4 )); then
+  step 5 "Start ranks 3, 2 and 1 on $(whost 3), $(whost 2) and $(whost 1), then rank 0 here"
+else
+  step 5 "Start ranks 5, 4, 3, 2 and 1 on $(whost 5), $(whost 4), $(whost 3), $(whost 2) and $(whost 1), then rank 0 here"
+fi
 ATTEMPT=1
 launch "$CTX"
 

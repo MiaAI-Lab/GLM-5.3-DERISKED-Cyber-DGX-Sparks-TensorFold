@@ -213,6 +213,12 @@ WORKER2="${WORKER2:-}"                           # rank 2's ssh target (e.g. mia
 WORKER3="${WORKER3:-}"                           # rank 3's ssh target (e.g. mia@spark4)
 WORKER4="${WORKER4:-}"                           # rank 4's ssh target (e.g. mia@spark5)
 WORKER5="${WORKER5:-}"                           # rank 5's ssh target (e.g. mia@spark6)
+# On a ring (./start-switchless.sh): FABRIC_PEER<i> is worker i's address on a neighbour's subnet (a routed address,
+# or an address on lo the Sparks route between them) for a worker across the ring, so its NFS mount goes out that
+# cable; unset, the worker's ssh address is used (right for a direct neighbour). RING_GRAPH=0: NCCL picks its own
+# devices instead of the ring's per-rank graph files.
+FABRIC_PEER="${FABRIC_PEER:-}"
+RING_GRAPH="${RING_GRAPH:-1}"
 # NCCL_COMM_ID's address at TP=6 and the ranks' lines to rank 0: an address of this Spark every worker reaches (auto:
 # what this Spark's host name resolves to, else its first address). The Spark across the ring reaches it through a
 # neighbour. SOCKET_IFNAME: NCCL's bootstrap netdev on every rank (auto: each Spark's default-route netdev, the LAN).

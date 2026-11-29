@@ -167,9 +167,14 @@ node_inventory() {
 }
 
 # pair_links <ranks...> (stdin: node_inventory lines, each prefixed with its rank): two nodes are linked where they
-# have addresses in one subnet (a direct cable). Prints "rank <r> <default netdev> <hcas> <gid or ->" (a node's RoCE
+# have addresses in one subnet (a direct cable). Prints "rank <r> <bootstrap netdev> <hcas> <gid or ->" (a node's RoCE
 # devices toward all its peers, in inventory order; the GID index when it is one for all of them), "peer <i> <worker
-# i's lowest address on its link to rank 0>" and "missing <a> <b>" for two ranks without a common subnet.
+# i's lowest address on its link to rank 0>", "missing <a> <b>" for two ranks without a common subnet, "ring <ranks...>"
+# when the links form one ring through every rank and no others (each rank linked to two), in its order from rank 0
+# toward its lower-numbered neighbour, "toward <r> <s> <hcas>" for every linked pair (r's RoCE devices on the subnets it
+# shares with s, in inventory order), and "prefix <len>": the shortest prefix length at which, on every link, each
+# device's address and exactly one of the peer's share a subnet and no two of a node's devices do, so NCCL's
+# subnet-aware routing can tell a port's two netdevs apart (NCCL_IB_SUBNET_PREFIX_LEN on the ring's graph files).
 pair_links() {
   python3 -c '
 import ipaddress, sys
@@ -181,6 +186,9 @@ for line in sys.stdin:
     elif len(f) == 5:
         nodes.setdefault(int(f[0]), []).append((f[1], f[2], ipaddress.ip_interface(f[3]), f[4]))
 ranks = [int(x) for x in sys.argv[1:]]
+# Pick one common subnet globally so every rank uses the same bootstrap rail.
+common = set.intersection(*(set(e[2].network for e in nodes.get(r, [])) for r in ranks))
+bootstrap_net = min(common, key=lambda n: (n.version, int(n.network_address), n.prefixlen), default=None)
 linked = lambda e, others: any(e[2].network == o[2].network for o in others)
 links = {r: set() for r in ranks}
 for r in ranks:
@@ -195,21 +203,56 @@ for r in ranks:
             continue
         links[r].add(s)
         used.update(id(e) for e in mine)
+        print("toward", r, s, ",".join(dict.fromkeys(e[1] for e in mine)))
         if r == 0:
             print("peer", s, min(o[2].ip for o in nodes[s] if linked(o, mine)))
     hcas, gids = [], set()
-    for e in nodes.get(r, []):
+    for e in nodes.get(r, []):              # in the node sysfs order
         if id(e) in used and e[1] not in hcas:
             hcas.append(e[1]); gids.add(e[3])
-    print("rank", r, default.get(r) or "-", ",".join(hcas) or "-", gids.pop() if len(gids) == 1 else "-")
+    bootstrap = default.get(r) or "-"
+    if bootstrap_net is not None:
+        bootstrap = min((e for e in nodes[r] if e[2].network == bootstrap_net), key=lambda e: e[2].ip)[0]
+    print("rank", r, bootstrap, ",".join(hcas) or "-", gids.pop() if len(gids) == 1 else "-")
+def splits(n):
+    for r in ranks:
+        for s in links[r]:
+            mine = [e for e in nodes.get(r, []) if linked(e, nodes.get(s, []))]
+            theirs = [o for o in nodes.get(s, []) if linked(o, mine)]
+            nets = [ipaddress.ip_interface(f"{e[2].ip}/{n}").network for e in mine]
+            if len(set(nets)) != len(nets) or any(sum(o[2].ip in net for o in theirs) != 1 for net in nets):
+                return False
+    return True
+own = max((e[2].network.prefixlen for r in ranks for e in nodes.get(r, [])), default=32)
+pre = next((n for n in range(own, 31) if splits(n)), None)
+if pre is not None:
+    print("prefix", pre)
+if len(ranks) > 3 and all(len(links[r]) == 2 for r in ranks):
+    order = [ranks[0], min(links[ranks[0]])]
+    while len(order) <= len(ranks):
+        nxt = (links[order[-1]] - {order[-2]}).pop()
+        if nxt == order[0]:
+            break
+        order.append(nxt)
+    if len(order) == len(ranks):
+        print("ring", *order)
 ' "$@"
 }
 
 # Filled by detect_links: each rank's bootstrap netdev, RoCE devices and GID index; the head's address toward each
 # worker (this Spark's address on its route there) and the worker's own address on the shared subnet.
 declare -a NODE_DEV=() NODE_HCAS=() NODE_GID=() LINK_HEAD_ADDR=() LINK_WORKER_ADDR=()
+# On a ring (FABRIC=ring): NODE_GRAPH[r], the host path of rank r's NCCL graph file (ring_graphs); TOWARD["r s"],
+# rank r's RoCE devices on the subnets it shares with rank s.
+declare -a NODE_GRAPH=()
+declare -A TOWARD=()
+# The fabric: mesh (a switch: every pair of ranks shares a RoCE subnet, NCCL reaches every rank directly) or ring
+# (four Sparks cabled as a ring without a switch: one subnet per cable, the two ranks across the ring are reached only
+# through a neighbour). ./start-switchless.sh sets FABRIC_EXPECT=ring; ./start.sh keeps mesh and refuses a ring.
+FABRIC=mesh
+RING_PREFIX=""
 detect_links() {
-  local i r k kind a b c d pairs missing='' peer
+  local i r k kind a b c d pairs missing='' peer ring='' order='' v
   local -a inv=()
   inv[0]=$(node_inventory)
   for i in $(worker_ids); do
@@ -225,10 +268,48 @@ detect_links() {
       rank) NODE_DEV[a]=${SOCKET_IFNAME:-$b}; NODE_HCAS[a]=$c; NODE_GID[a]=$d; [[ "$d" != - ]] || NODE_GID[a]='' ;;
       peer) LINK_WORKER_ADDR[a]=$b ;;
       missing) missing+=" $a-$b" ;;
+      toward) TOWARD["$a $b"]=$c ;;
+      prefix) RING_PREFIX=$a ;;
+      ring) ring="$a $b $c $d" ;;
     esac
   done <<<"$pairs"
-  # a switch: every pair of Sparks on one RoCE subnet, so NCCL reaches every rank directly, in any order
-  [[ -z "$missing" ]] || fail E_FABRIC "Some of these six Sparks share no RoCE subnet (ranks$missing): on a switch every Spark's ConnectX-7 ports need an address on the switch's subnet (ip -4 addr)."
+  ring=$(xargs <<<"$ring")
+  # FABRIC_EXPECT (./start.sh: mesh, a switch; ./start-switchless.sh: ring): stop on the other fabric, naming the
+  # launcher that fits, instead of failing later inside NCCL.
+  if [[ -n "${FABRIC_EXPECT:-}" ]]; then
+    if [[ "$FABRIC_EXPECT" == mesh && -n "$missing" && -n "$ring" ]]; then
+      fail E_FABRIC "These $TP Sparks are cabled as a ring without a switch (no RoCE subnet between ranks$missing): use ./start-switchless.sh."
+    elif [[ "$FABRIC_EXPECT" == ring && -z "$missing" ]]; then
+      fail E_FABRIC "Every pair of these $TP Sparks shares a RoCE subnet (a switch), not a ring: use ./start.sh."
+    fi
+  fi
+  if [[ -n "$missing" && -n "$ring" ]]; then
+    # a ring: rank 0 to TP-1 cabled in order, one subnet per cable; the ranks across it are reached through a neighbour
+    [[ "$ring" == "$(seq -s ' ' 0 $(( TP - 1 )))" ]] || {
+      for k in $(cut -d' ' -f2- <<<"$ring"); do order+=", $(whost "$k")"; done
+      fail E_FABRIC "The Sparks are cabled as a ring, but the workers are not in its order (rank 0 to $(( TP - 1 )): this Spark$order around it): set WORKER .. $(wvar WORKER $(( TP - 1 ))) in that order (with FABRIC_PEER<i> for each rank across the ring, and NFS_SERVER<i> / WORKER_HF_CACHE if set)."
+    }
+    FABRIC=ring
+    missing=''
+    log "[I_FABRIC] A cabled ring: rank 0 to $(( TP - 1 )) in rank order, one subnet per cable; NCCL runs its ring algorithm over the graph files of ring_graphs."
+    # Across the ring from this Spark: no cable, so its NFS mount goes to this Spark's address on the route there, over
+    # a neighbour. FABRIC_PEER<i> names the worker's address on a neighbour's subnet (a routed address, or an address
+    # on lo the Sparks route between them); without it the worker's own ssh address is used.
+    for i in $(worker_ids); do
+      [[ -z "${LINK_WORKER_ADDR[i]:-}" ]] || continue
+      v=$(wvar FABRIC_PEER "$i"); peer=${!v:-}
+      [[ -n "$peer" ]] || { peer=$(whost "$i"); warn W_FABRIC "rank $i ($(whost "$i")) is across the ring and FABRIC_PEER$i is unset: its NFS mount uses this Spark's route to $peer. Set FABRIC_PEER$i to the worker's address on a neighbour's subnet."; }
+      if [[ ! "$peer" =~ ^[0-9]+(\.[0-9]+){3}$ ]]; then
+        c=$(getent ahostsv4 "$peer" | awk 'NR == 1 {print $1}') || true
+        [[ -n "$c" ]] || fail E_FABRIC "Cannot resolve $peer ($(wvar WORKER "$i")) to an IPv4 address."
+        peer=$c
+      fi
+      LINK_WORKER_ADDR[i]=$peer
+    done
+  else
+    # a switch: every pair of Sparks on one RoCE subnet, so NCCL reaches every rank directly, in any order
+    [[ -z "$missing" ]] || fail E_FABRIC "Some of these $TP Sparks share no RoCE subnet (ranks$missing): on a switch every Spark's ConnectX-7 ports need an address on the switch's subnet (ip -4 addr); four Sparks cabled as a ring use ./start-switchless.sh."
+  fi
   for i in $(worker_ids); do
     peer=${LINK_WORKER_ADDR[i]:-}
     if [[ -z "$peer" ]]; then
@@ -243,14 +324,75 @@ detect_links() {
     read -r LINK_HEAD_ADDR[i] _ <<<"$(link_info "$peer")" || true
     [[ -n "${LINK_HEAD_ADDR[i]:-}" ]] || fail E_FABRIC "No route from this Spark to $peer (rank $i, $(whost "$i"))."
   done
+  # On a ring rank 0's NCCL bootstrap socket binds the netdev that carries MASTER_ADDR (an address every rank reaches:
+  # the LAN or an overlay), not the default route's when that is another interface.
+  if [[ "$FABRIC" == ring && -n "$MASTER_ADDR" && -z "${SOCKET_IFNAME:-}" ]]; then
+    k=$(ip -o -4 addr show | awk -v a="$MASTER_ADDR" '$4 ~ "^"a"/" {print $2; exit}')
+    [[ -z "$k" ]] || NODE_DEV[0]=$k
+  fi
   for r in $(seq 0 $(( TP - 1 ))); do
     [[ -n "${NODE_DEV[r]:-}" && "${NODE_DEV[r]}" != - ]] \
-      || fail E_FABRIC "rank $r has no default route: set SOCKET_IFNAME to the netdev of the network all six Sparks share (NCCL's bootstrap socket)."
+      || fail E_FABRIC "rank $r has no default route: set SOCKET_IFNAME to the netdev of the network all $TP Sparks share (NCCL's bootstrap socket)."
     [[ -n "${NODE_HCAS[r]:-}" && "${NODE_HCAS[r]}" != - ]] \
       || fail E_FABRIC "rank $r shares no RoCE subnet with any other rank: check the ConnectX-7 cabling and addresses (ip -4 addr)."
   done
-  log "[I_FABRIC] A switch: every pair of the six Sparks shares a RoCE subnet; RoCE v2 GID index ${NODE_GID[0]:-per device}/${NODE_GID[1]:-per device}/${NODE_GID[2]:-per device}/${NODE_GID[3]:-per device}/${NODE_GID[4]:-per device}/${NODE_GID[5]:-per device}."
-  for r in $(seq 0 $(( TP - 1 ))); do log "[I_FABRIC] rank $r: NCCL on ${NODE_HCAS[r]} (bootstrap ${NODE_DEV[r]})."; done
+  if [[ "$FABRIC" == ring ]]; then
+    # every ring channel runs over a cable: each rank's graph file listens on its devices toward the previous rank,
+    # and NCCL's subnet-aware routing moves each send to the next (ring_graphs, nccl_env_n's ring settings)
+    [[ "${RING_GRAPH:-1}" == 0 ]] || ring_graphs
+    log "[I_FABRIC] A ring: RoCE v2 GID index ${NODE_GID[0]:-per device}/${NODE_GID[1]:-per device}/${NODE_GID[2]:-per device}/${NODE_GID[3]:-per device}; subnet prefix ${RING_PREFIX:-none} keeps each port's netdevs apart."
+  else
+    log "[I_FABRIC] A switch: every pair of the $TP Sparks shares a RoCE subnet; RoCE v2 GID index ${NODE_GID[0]:-per device}/${NODE_GID[1]:-per device}/${NODE_GID[2]:-per device}/${NODE_GID[3]:-per device}."
+  fi
+  for r in $(seq 0 $(( TP - 1 ))); do log "[I_FABRIC] rank $r: NCCL on ${NODE_HCAS[r]} (bootstrap ${NODE_DEV[r]}${NODE_GRAPH[r]:+, graph ${NODE_GRAPH[r]}.xml})."; done
+}
+
+# ring_graphs (FABRIC=ring): an NCCL graph file for each rank, so that every ring channel runs over a cable. With one
+# GPU a node NCCL takes one RoCE device a channel for both its receive from the previous rank and its send to the next,
+# the same device index on every node; on a ring cabled port to like port a node's two neighbours sit on different
+# ports, and which one alternates around the ring, so NCCL's own pick (or its fused "rocep1s0f0+rocep1s0f1" devices,
+# which stripe each connection over both ports) sends part of the traffic to a port without that peer. Each file names,
+# channel by channel, a device toward the previous rank (where the node listens); subnet-aware routing then moves each
+# send to the device on the next rank's subnet. NCCL numbers the devices in NCCL_IB_HCA's (inventory) order, which
+# NODE_HCAS keeps. RING_GRAPH=0: NCCL picks the devices itself (no graph files).
+ring_graphs() {
+  local r prev next path
+  for r in 0 $(worker_ids); do
+    prev=$(( (r + TP - 1) % TP )); next=$(( (r + 1) % TP ))
+    if (( r == 0 )); then path="$STATE_DIR/nccl-graph-rank0"; else
+      path=$(wsh_n "$r" "mkdir -p \"\$HOME/.local/state/glm53-tensorfold\"; printf %s \"\$HOME/.local/state/glm53-tensorfold/nccl-graph-rank$r\"") ||
+        fail E_FABRIC "Could not reach $(whost "$r") to write its NCCL graph file."
+    fi
+    NODE_GRAPH[r]=$path
+    if [[ "${DRY_RUN:-0}" == 1 ]]; then
+      log "[I_DRY_RUN] rank $r's NCCL graph file would be written to $path.xml"
+      continue
+    fi
+    if (( r == 0 )); then mkdir -p "$STATE_DIR"; graph_xml "$r" "$prev" > "$path.xml"
+    else graph_xml "$r" "$prev" | wsh_n "$r" "cat > '$path.xml'" || fail E_FABRIC "Could not write $path.xml on $(whost "$r")."; fi
+  done
+}
+
+# graph_xml <rank> <previous rank>: an NCCL graph whose channels listen on rank's devices toward the previous rank, a
+# port and its twin in turn (subnet-aware routing moves each send to the device on the receiver's subnet).
+graph_xml() {
+  local r=$1 prev=$2 k n d idx ch='' all toward xml
+  IFS=, read -r -a all <<<"${NODE_HCAS[r]}"
+  IFS=, read -r -a toward <<<"${TOWARD["$r $prev"]:-}"
+  (( ${#toward[@]} )) || fail E_FABRIC "rank $r has no RoCE device toward rank $prev."
+  for (( k = 0; k < ${NCCL_CHANNELS:-4}; k++ )); do
+    d=${toward[k % ${#toward[@]}]}; idx=-1
+    for (( n = 0; n < ${#all[@]}; n++ )); do [[ "${all[n]}" == "$d" ]] && idx=$n; done
+    ch+="    <channel><net dev=\"$idx\"/><gpu dev=\"0\" rank=\"0\"/><net dev=\"$idx\"/></channel>"$'\n'
+  done
+  xml="<graphs version=\"1\">"$'\n'
+  for k in "0 4" "1 3"; do
+    xml+="  <graph id=\"${k% *}\" pattern=\"${k#* }\" crossnic=\"1\" nchannels=\"${NCCL_CHANNELS:-4}\" speedintra=\"12\" speedinter=\"12\" latencyinter=\"0\" typeintra=\"LOC\" typeinter=\"P2C\" samechannels=\"1\">"$'\n'"$ch  </graph>"$'\n'
+  done
+  for k in "4 6" "2 3" "3 5"; do
+    xml+="  <graph id=\"${k% *}\" pattern=\"${k#* }\" crossnic=\"0\" nchannels=\"0\" speedintra=\"0\" speedinter=\"0\" latencyinter=\"0\" typeintra=\"LOC\" typeinter=\"LOC\" samechannels=\"0\"/>"$'\n'
+  done
+  printf '%s</graphs>\n' "$xml"
 }
 
 # A read-only per-boot fabric health record; no benchmark can displace serving traffic.
@@ -290,8 +432,18 @@ tp6_rank_env() {
   for kv in "${RANK_EXTRA_ENV_ARGS[@]}"; do RANK_ENV+=(-e "$kv"); done
   (( r != 0 )) || RANK_ENV+=(-e "NCCL_SOCKET_IFNAME=${NODE_DEV[r]}")
   [[ -z "${NODE_GID[r]}" ]] || RANK_ENV+=(-e "NCCL_IB_GID_INDEX=${NODE_GID[r]}")
+  # On a ring (FABRIC=ring): NCCL's ring algorithm (its all-gather only sends to the next rank, over a cable), the
+  # rank's graph file so every channel listens on its devices toward the previous rank, subnet-aware routing to reach
+  # the next rank's subnet, and no NIC fusion (NCCL_IB_MERGE_NICS=0: the fused "rocep1s0f0+rocep1s0f1" devices stripe
+  # each connection over a port without that peer).
+  if [[ "$FABRIC" == ring ]]; then
+    RANK_ENV+=(-e "NCCL_ALGO=${NCCL_ALGO:-Ring}" -e NCCL_IB_MERGE_NICS=0 -e NCCL_CROSS_NIC=1 -e NCCL_IB_SUBNET_AWARE_ROUTING=1)
+    [[ -z "${NODE_GRAPH[r]:-}" ]] || RANK_ENV+=(-e NCCL_GRAPH_FILE=/nccl-graph.xml -v "${NODE_GRAPH[r]}.xml:/nccl-graph.xml:ro")
+    [[ -z "$RING_PREFIX" ]] || RANK_ENV+=(-e "NCCL_IB_SUBNET_PREFIX_LEN=${NCCL_IB_SUBNET_PREFIX_LEN:-$RING_PREFIX}")
+  fi
   # ROCE_MESH: fabric/tp's bootstrap on rank 0's address on the switch's subnet, each rank's HCAs with their GID
-  if [[ "${ROCE_MESH:-0}" == 1 ]]; then
+  # (a switch only: the mesh writes to every peer, and on a ring no cable reaches the ranks across it)
+  if [[ "${ROCE_MESH:-0}" == 1 && "$FABRIC" != ring ]]; then
     local hcas='' h
     for h in ${NODE_HCAS[r]//,/ }; do hcas+="${hcas:+,}$h${NODE_GID[r]:+:${NODE_GID[r]}}"; done
     RANK_ENV+=(-e TF_GLM_ROCE_MESH=1 -e TF_TP_KERNEL_IMAGE=/opt/tensorfold/tp_mailbox.fatbin -e "TF_TP_MASTER=${LINK_HEAD_ADDR[1]}"
