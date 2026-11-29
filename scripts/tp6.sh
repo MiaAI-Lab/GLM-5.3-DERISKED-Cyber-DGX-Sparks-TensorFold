@@ -368,8 +368,15 @@ ring_graphs() {
       log "[I_DRY_RUN] rank $r's NCCL graph file would be written to $path.xml"
       continue
     fi
+    # wsh_n feeds its script on ssh's stdin, so a pipe into it never reaches the remote cat and the
+    # graph file is created empty (NCCL then dies in ncclCommInitRank). wssh_n forwards stdin.
     if (( r == 0 )); then mkdir -p "$STATE_DIR"; graph_xml "$r" "$prev" > "$path.xml"
-    else graph_xml "$r" "$prev" | wsh_n "$r" "cat > '$path.xml'" || fail E_FABRIC "Could not write $path.xml on $(whost "$r")."; fi
+    else
+      graph_xml "$r" "$prev" | wssh_n "$r" bash -c "cat > $(printf '%q' "$path.xml")" \
+        || fail E_FABRIC "Could not write $path.xml on $(whost "$r")."
+      wssh_n "$r" test -s "$path.xml" \
+        || fail E_FABRIC "rank $r's NCCL graph $path.xml is empty on $(whost "$r")."
+    fi
   done
 }
 
