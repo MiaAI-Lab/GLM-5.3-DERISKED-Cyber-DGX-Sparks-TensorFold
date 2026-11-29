@@ -12,8 +12,9 @@
 # Tailscale IPv4 when tailscale is up (a LAN address two Sparks behind different routers cannot reach each other is a
 # common reason to run a ring), else start-tp6-main.sh's default-route address.
 #
-# ROCE_MESH is off: the mesh's one-shot writes go to every peer, and on a ring no cable reaches the ranks across it;
-# NCCL's ring algorithm carries every collective instead.
+# ROCE_MESH is off: the mesh's one-shot writes go to every peer, and on a ring no cable reaches the ranks across it.
+# ROCE_RING=1 (default) carries the decode all-gathers by the engine's RoCE ring all-gather instead, neighbours
+# relaying to the rank across; NCCL's ring algorithm carries the prompt exchanges. ROCE_RING=0: NCCL carries everything.
 #
 # Usage: ./start-switchless.sh [restart]   (./stop.sh stops it; DRY_RUN=1 ./start-switchless.sh prints the ring it
 # finds and every rank's command, and changes nothing)

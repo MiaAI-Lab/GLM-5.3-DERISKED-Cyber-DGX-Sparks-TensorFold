@@ -431,10 +431,28 @@ fabric_status() {
 # (cuda_native.zig), and the engine's std library then stops at the first stderr lock after that. Without it a
 # follower keeps NCCL_COMM_ID, and NCCL finds its bootstrap interface by that address's subnet: MASTER_ADDR is
 # therefore this Spark's address on the network every Spark shares (the LAN), not an alias only this Spark holds.
+# ring_hcas <rank>: TF_ROCE_HCA for the engine's RoCE ring all-gather, the rank's device toward the previous rank
+# then the one toward the next (roce_ring.zig takes them in that order, one device a cable).
+ring_hcas() {
+  local r=$1 prev next p n
+  prev=$(( (r + TP - 1) % TP )); next=$(( (r + 1) % TP ))
+  p=${TOWARD["$r $prev"]:-}; n=${TOWARD["$r $next"]:-}
+  [[ -n "$p" && -n "$n" ]] || fail E_FABRIC "rank $r has no RoCE device toward rank $([[ -n "$p" ]] && echo "$next" || echo "$prev")."
+  printf '%s,%s' "${p%%,*}" "${n%%,*}"
+}
+
 tp6_rank_env() {
   local r=$1
   RANK_ENV=(-e "TF_GLM_RANK=$r" -e "NCCL_IB_HCA=${NODE_HCAS[r]}")
   local kv
+  # ROCE_RING=1 on a ring: the engine's RoCE ring all-gather; otherwise TF_ROCE=0 (the two-rank RoCE path is not for
+  # three ranks or more, and the mesh has its own switch). A RANK_EXTRA_ENV word comes later and wins over these.
+  if [[ "$FABRIC" == ring && "${ROCE_RING:-1}" == 1 ]]; then
+    kv=$(ring_hcas "$r") || exit 1
+    RANK_ENV+=(-e TF_ROCE=1 -e TF_ROCE_RING=1 -e "TF_ROCE_HCA=$kv")
+  else
+    RANK_ENV+=(-e TF_ROCE=0)
+  fi
   [[ "${KV:-}" == fp8 && "${KV8_CODES:-int8}" == int8 ]] && RANK_ENV+=(-e TF_GLM_KV8_INT8=1)
   # REQUEST includes these switches, so each rank must receive them; explicit user rank overrides remain last.
   for kv in "${!RANK_SWITCHES[@]}"; do RANK_ENV+=(-e "$kv=${RANK_SWITCHES[$kv]}"); done

@@ -81,9 +81,19 @@ are reached through a neighbour. Beyond the switch start, a ring needs:
   back to this Spark's Tailscale IPv4 when the LAN does not carry between two Sparks.
 - This Spark's NFS export of the checkpoint and drafter paths to the workers' addresses on their routes here.
 - `ROCE_MESH` stays off: its one-shot writes go to every peer, and no cable reaches the ranks across a ring.
+- `ROCE_RING=1` (default): the engine's RoCE ring all-gather (patch 0108) carries the decode all-gathers, each rank
+  writing to both neighbours, who relay to the rank across. NCCL carries the prompt exchanges. `ROCE_RING=0` leaves
+  every collective on NCCL.
 
-The TP4 numbers above were measured on a switch. On a ring `TF_ROCE` and the mesh stay off, so NCCL carries every
-collective.
+The TP4 numbers above were measured on a switch. On the ring, measured with `scripts/tests/bench.py` at a
+196,608-token window, GPU clocks ~2,190 MHz (2026-11-29, Derisked):
+
+| | prefill 9.4K / 37K tok/s | decode prose / code tok/s |
+| --- | --- | --- |
+| `ROCE_RING=0` (NCCL carries everything) | 1,292 / 1,329 | 23.6 / 36.6 |
+| **`ROCE_RING=1`** (default) | 1,281 / 1,328 | **25.1 / 39.2** |
+
+Replies are identical with it on and off (12 of 12).
 
 ### TP6 (six Sparks)
 

@@ -1,5 +1,18 @@
 # Changelog
 
+- **2026-11-29** -- **Four Sparks cabled as a ring: the decode all-gathers by RoCE (`ROCE_RING=1`, default).**
+  `./start-switchless.sh` left every collective on NCCL's ring algorithm (`TF_ROCE=0`). The engine's RoCE ring
+  all-gather (patch 0108, `TF_ROCE=1 TF_ROCE_RING=1`) now carries a decode window's all-gathers and the drafter's:
+  `scripts/tp6.sh` gives each rank `TF_ROCE_HCA` as its device toward the previous rank then the next, and the start
+  checks that all four ranks brought it up (`W_ROCE` otherwise; they fall back to NCCL together). NCCL keeps the
+  prompt exchanges. Launcher only: the image is unchanged.
+  - **Measured** (ring, Derisked, 196,608 tokens, `scripts/tests/bench.py`, GPU clocks 2,177-2,190 MHz on all four
+    ranks), off then on: decode prose 23.6 -> 25.1 tok/s (+6.4%), code 36.6 -> 39.2 (+7.1%); prefill 1,292 / 1,329 ->
+    1,281 / 1,328 tok/s at 9.4K / 37K (unchanged). A 2-row verify 65.8 -> 60.9 ms, an 8-row one 129.2 -> 115.4;
+    the second all-gather of a layer 6.75 -> 3.54 ms a round (the switch's mesh: 3.39). 12 of 12 replies identical
+    (8 greedy, 4 seeded).
+  - `NCCL_PROTO=Simple` on top measured nothing (prefill 1,262 / 1,325, prose 24.9): not set.
+
 - **2026-11-26** — **`./stop.sh` replaces `./stop-tp6.sh`** and stops either layout: `./start.sh` (TP4) or
   `./start-tp6.sh` (TP6). It already checked all six Sparks; only the name and its messages change.
 - **2026-11-25** — **K4 with the unified and neon stacks; gr8 quants supported, not bundled; 3 GiB reserve.**
