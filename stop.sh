@@ -159,6 +159,9 @@ for i in $(worker_ids); do wssh_n "$i" sh -c 'rm -f "$HOME/.cache/aevonix-glm53/
 left=''
 [[ -z "$( { docker ps -aq --filter "name=^${CONTAINER_NAME}\$"; docker ps -aq --filter label=tf.recipe=glm53-nvfp4; } 2>/dev/null)" ]] || left+="$(hostname -s) "
 for i in $(worker_ids); do
+  # Spare slots of a shorter run are not Sparks this recipe started. Skip them before the probe,
+  # or an unanswered dummy (WORKER4/WORKER5 at TP4) fails the stop that just cleared the real ranks.
+  [[ "${TP6_RANKS:-6}" =~ ^[1-9][0-9]*$ ]] && (( i >= TP6_RANKS )) && continue
   (( dead[i] )) && continue
   if (( ${foreign[i]:-0} )); then   # another recipe's container of the same name: only this recipe's label counts
     ids=$(wssh_n "$i" sh -c "docker ps -aq --filter label=tf.recipe=glm53-nvfp4" 2>/dev/null) \
