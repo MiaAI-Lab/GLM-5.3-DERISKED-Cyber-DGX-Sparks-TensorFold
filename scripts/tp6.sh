@@ -390,7 +390,9 @@ graph_xml() {
   for (( k = 0; k < ${NCCL_CHANNELS:-4}; k++ )); do
     d=${toward[k % ${#toward[@]}]}; idx=-1
     for (( n = 0; n < ${#all[@]}; n++ )); do [[ "${all[n]}" == "$d" ]] && idx=$n; done
-    ch+="    <channel><net dev=\"$idx\"/><gpu dev=\"0\" rank=\"0\"/><net dev=\"$idx\"/></channel>"$'\n'
+    # rank is this process's NCCL rank. A hardcoded 0 makes every other rank die in
+    # ncclTopoRankToIndex ("could not find rank 0").
+    ch+="    <channel><net dev=\"$idx\"/><gpu dev=\"0\" rank=\"$r\"/><net dev=\"$idx\"/></channel>"$'\n'
   done
   xml="<graphs version=\"1\">"$'\n'
   for k in "0 4" "1 3"; do
