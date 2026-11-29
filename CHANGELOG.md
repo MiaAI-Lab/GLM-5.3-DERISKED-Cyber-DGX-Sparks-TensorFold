@@ -12,6 +12,18 @@
     the second all-gather of a layer 6.75 -> 3.54 ms a round (the switch's mesh: 3.39). 12 of 12 replies identical
     (8 greedy, 4 seeded).
   - `NCCL_PROTO=Simple` on top measured nothing (prefill 1,262 / 1,325, prose 24.9): not set.
+  - **Measured negatives, not shipped.** Prompt exchanges both ways round the ring (a second side communicator
+    with the ranks reversed, each prompt half split across the two directions):
+    both directions of every cable carried ~1.7 GB/s each, the same ~3.4 GB/s total as one way, and prefill went
+    1,281 / 1,328 -> 1,239 / 1,297 tok/s (decode 24.8 / 38.6). The wire direction is not what limits the prompt
+    exchange, and the reversed half changes the fp32 sum order: dropped. The split `[q_a | kv_a]` projection gathered
+    by the RoCE ring instead of the replicated projection measured -0.13% / -0.08% (prose / code, policy bit 5 A/B in
+    one boot, short prompts), inside noise; no log line confirmed the split path ran: dropped. Routing the index-scan
+    candidates (32,768+ keys) by the RoCE ring was not exercised.
+  - **Needle** on the ring with `ROCE_RING=1` (196,608 tokens): a 181,762-token prompt, needle at depth 0.90,
+    found; 12 of 12 replies identical to the NCCL boot on that boot too. The RoCE ring region adds ~40 MiB pinned a
+    rank. Not requalified at 262,144: there a rank that also ran other containers fell under the memory guard's
+    floor, as it had the same day before this change.
 
 - **2026-11-26** — **`./stop.sh` replaces `./stop-tp6.sh`** and stops either layout: `./start.sh` (TP4) or
   `./start-tp6.sh` (TP6). It already checked all six Sparks; only the name and its messages change.
