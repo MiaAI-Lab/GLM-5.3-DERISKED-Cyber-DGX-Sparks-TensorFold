@@ -59,7 +59,13 @@ for i in $(worker_ids); do
   rc=0; wssh_n "$i" docker container inspect "$CONTAINER_NAME" >/dev/null 2>&1 || rc=$?
   if (( rc == 0 )); then there[i]=1
   elif (( rc == 124 || rc == 137 || rc == 255 )); then
-    dead[i]=1; warn W_WORKER "Rank $i's Spark $(whost "$i") gave no answer within $REMOTE_TIMEOUT s (ssh/docker); it is skipped."
+    # A shorter run (TP6_RANKS=4) still lists WORKER4/WORKER5 so prepare.sh's check passes. Those
+    # targets are not Sparks this start uses, so an unanswered probe must not fail the stop.
+    if [[ "${TP6_RANKS:-6}" =~ ^[1-9][0-9]*$ ]] && (( i >= TP6_RANKS )); then
+      warn W_WORKER "Rank $i ($(whost "$i")) is past TP6_RANKS=${TP6_RANKS} and did not answer; not counted."
+    else
+      dead[i]=1; warn W_WORKER "Rank $i's Spark $(whost "$i") gave no answer within $REMOTE_TIMEOUT s (ssh/docker); it is skipped."
+    fi
   fi
 done
 dead_ranks=$(for i in $(worker_ids); do (( dead[i] )) && printf '%s ' "$i"; done; true)
