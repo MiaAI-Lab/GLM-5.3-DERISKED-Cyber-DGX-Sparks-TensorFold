@@ -363,6 +363,10 @@ recipes; every patch not listed under other authors below):
 | 0235 | [@devopsfortunato](https://github.com/devopsfortunato), backported by [@laidick](https://github.com/laidick) | [#2276](https://github.com/ashhart/TensorFold/pull/2276), [Flash recipe #20](https://github.com/MiaAI-Lab/GLM-5.3-Flash-DGX-Sparks-1104/pull/20) |
 | 0237 | Ash Hart ([@ashhart](https://github.com/ashhart)), backported by [@wangtianwen07](https://github.com/wangtianwen07) | [#2442](https://github.com/ashhart/TensorFold/pull/2442), [Flash recipe #41](https://github.com/MiaAI-Lab/GLM-5.3-Flash-DGX-Sparks-1104/pull/41) |
 
+**Switchless ring.** [@javierbits](https://github.com/javierbits) ([#6](https://github.com/MiaAI-Lab/GLM-5.3-DERISKED-Cyber-DGX-Sparks-TensorFold/pull/6)):
+the launcher for four Sparks cabled as a ring with no switch (`./start-switchless.sh`) and its default of carrying the
+decode all-gathers over the engine's RoCE ring all-gather (`ROCE_RING=1`, patch 0108).
+
 **Models** (none is in this repository; each is downloaded by the user under its own licence):
 
 - [`Mia-AiLab/GLM-5.3-DERISKED-Cyber-EXL3-4bpw`](https://huggingface.co/Mia-AiLab/GLM-5.3-DERISKED-Cyber-EXL3-4bpw), the DERISKED lane, by Mia's AI Lab.
