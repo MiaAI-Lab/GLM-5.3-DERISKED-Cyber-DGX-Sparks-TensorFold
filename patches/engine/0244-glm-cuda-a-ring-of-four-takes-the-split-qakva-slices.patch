@@ -1,0 +1,48 @@
+From: Javier <jvr0x@proton.me>
+Subject: [PATCH 244/244] glm cuda: a ring of four takes the split [q_a | kv_a] slices, their gather on the RoCE ring
+
+With TF_ROCE_RING=1 a decode window ran the replicated [q_a | kv_a] projection (15.4 MiB a layer a rank) because the
+split slices asked for the mesh. The ring's all-gather carries the same bytes, so the window takes the slices (4.1 MiB)
+and TF_GLM_L2PF's site q beside their gather, as on a switch. Policy bit 5 still asks for the replicated projection.
+
+---
+diff --git a/zig/src/families/glm/cuda_forward.zig b/zig/src/families/glm/cuda_forward.zig
+index 074691847..5dd77419e 100644
+--- a/zig/src/families/glm/cuda_forward.zig
++++ b/zig/src/families/glm/cuda_forward.zig
+@@ -366,10 +366,12 @@ pub const Forward = struct {
+             .local => return false,
+             .nccl => |x| x,
+         };
+-        const m = n.mesh orelse return false;
+         const world = r.w.share.world;
+         const sbytes = rows * a.dec_cw * 2;
+-        return m.fits(sbytes) and world * sbytes <= world * r.b.rows * r.w.config.hidden * 4;
++        if (world * sbytes > world * r.b.rows * r.w.config.hidden * 4) return false;
++        if (n.mesh) |m| return m.fits(sbytes);
++        // a ring of four with its RoCE all-gather up (TF_ROCE_RING=1) takes the slices too: the gather rides the ring
++        return if (n.group) |g| if (g.ring) |x| x.fits(sbytes) else false else false;
+     }
+ 
+     /// splitFits for layer `j` of rank `r` (false past the last layer or off the DSA mixer).
+@@ -510,8 +512,9 @@ pub const Forward = struct {
+     }
+ 
+     /// A decode window's [q_a | kv_a] split across the ranks (TF_GLM_DSA_SPLIT_QKVA, default on with the mesh): this
+-    /// rank's columns into its slot of the gathered room, every rank's slots gathered by the mesh, then back into the
+-    /// rows of s.dp; false (nothing run) where the replicated projection stays (a prompt chunk, no slice, no mesh).
++    /// rank's columns into its slot of the gathered room, every rank's slots gathered by the mesh (or, on a ring of
++    /// four, by its RoCE all-gather), then back into the rows of s.dp; false (nothing run) where the replicated
++    /// projection stays (a prompt chunk, no slice, neither the mesh nor the ring).
+     fn splitProj(f: *const Forward, r: Rank, a: dsa_block.Layer, rows: usize, j: usize) !bool {
+         if (!splitWanted(r.b.prefill, a.dec_n, f.ranks.len, f.policy)) return false;
+         const n = switch (f.exchange) {
+@@ -527,7 +530,7 @@ pub const Forward = struct {
+         const v2 = if (v4 == null) f.prefetchV2() else null; // policy bit 16: site q (the indexer's and kv_b's next weights) beside this gather
+         if (v4) |sf| try f.prefetch().?.forkV4(f.stream, j, .q, sf, f.m.glue.l2_epoch, true);
+         if (v2) |sf| try f.prefetch().?.forkV2(f.stream, j, .q, sf);
+-        try n.mesh.?.allGatherBytes(mine, base, sbytes, f.stream.handle);
++        if (n.mesh) |m| try m.allGatherBytes(mine, base, sbytes, f.stream.handle) else try n.group.?.allGather(f.stream, mine, base, sbytes);
+         if (v2 != null) try f.prefetch().?.stopV3(f.stream, f.l2Epoch());
+         if (v4 != null and !f.prefetch().?.k4.next) try f.prefetch().?.stopV3(f.stream, f.m.glue.l2_epoch);
+         const total = a.q_lora + a.rowW();
