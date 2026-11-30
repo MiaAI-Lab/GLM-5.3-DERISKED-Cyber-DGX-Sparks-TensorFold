@@ -152,6 +152,16 @@ License 2.0), carried upstream in TensorFold as `zig/src/cuda/roce.zig`.
   contributors, after the proposal in issue [#1197](https://github.com/ashhart/TensorFold/issues/1197) by RS91Dev
   ([@RS91Dev](https://github.com/RS91Dev)).
 
+## The switchless ring (four Sparks, no switch)
+
+- **`start-switchless.sh`** and the ring fabric in `scripts/tp6.sh` (finding the ring, refusing workers that are not in
+  its order, an NCCL graph file for every rank, `FABRIC_PEER<i>` for the rank across) were authored by
+  [@javierbits](https://github.com/javierbits) in this repository's
+  [#6](https://github.com/MiaAI-Lab/GLM-5.3-DERISKED-Cyber-DGX-Sparks-TensorFold/pull/6).
+- **`ROCE_RING=1`**, the ring's default, is from the same pull request: the launcher gives every rank its RoCE devices
+  toward both neighbours and turns on the engine's RoCE ring all-gather for the decode all-gathers
+  (`scripts/tests/ring-roce.sh` checks the launch). The all-gather itself is patch 0108, by Mia's AI Lab.
+
 ## Ideas and formats
 
 - **EXLR8** (format exlr8-v2), its MIT-licensed reference loader, and both releases of the GLM-5.3 EXLR8 checkpoint
