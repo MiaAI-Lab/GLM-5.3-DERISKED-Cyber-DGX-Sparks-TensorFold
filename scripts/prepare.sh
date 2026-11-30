@@ -157,6 +157,7 @@ validate_config() {
   [[ -z "$HOST_CACHE_GIB" || "$HOST_CACHE_GIB" == auto ]] || is_number "$HOST_CACHE_GIB" \
     || fail E_CONFIG 'HOST_CACHE_GIB must be a number of GiB, 0 (off), auto or empty (TF_GLM_HOST_CACHE_GIB).'
   [[ "$ROCE" =~ ^(on|off)$ ]] || fail E_CONFIG 'ROCE must be on or off (TF_ROCE).'
+  [[ "$ROCE_RING" =~ ^[01]$ ]] || fail E_CONFIG 'ROCE_RING must be 0 or 1 (TF_ROCE_RING on a ring).'
   [[ "$MEMGUARD" =~ ^[01]$ ]] || fail E_CONFIG 'MEMGUARD must be 0 or 1.'
   is_number "$MEMGUARD_FLOOR_GIB" || fail E_CONFIG 'MEMGUARD_FLOOR_GIB must be a number of GiB.'
   for key in MEMGUARD_HOLD_S MEMGUARD_INTERVAL_S; do

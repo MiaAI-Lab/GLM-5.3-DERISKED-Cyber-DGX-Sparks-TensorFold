@@ -8,7 +8,12 @@
 set -euo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
 # Six Sparks on a switch: every pair's ConnectX-7 ports share a RoCE subnet, NCCL reaches every rank directly.
-TP6_START=${TP6_START:-./start-tp6.sh}; FABRIC_DESC='a switch'  # ./start.sh (four Sparks) names itself here
+# A ring (FABRIC_EXPECT=ring, ./start-switchless.sh): four Sparks cabled in rank order without a switch, one subnet
+# per cable; NCCL runs its ring algorithm over per-rank graph files and the ranks across the ring are reached
+# through a neighbour (scripts/tp6.sh detect_links).
+TP6_START=${TP6_START:-./start-tp6.sh}
+FABRIC_EXPECT=${FABRIC_EXPECT:-mesh}
+if [[ "$FABRIC_EXPECT" == ring ]]; then FABRIC_DESC='a cabled ring without a switch'; else FABRIC_DESC='a switch'; fi  # ./start.sh (four Sparks) and ./start-switchless.sh name themselves here
 # MODEL_FORMAT k4 (the default), derisked and exlr8 are four-rank checkpoints: TP6_RANKS=4 is implied unless it is set (a start that
 # names its checkpoint through HF_CACHE_DIR or MODEL_DIR has no format and keeps TP6_RANKS as it gives it)
 if [[ -z "${TP6_RANKS:-}" ]]; then
@@ -73,7 +78,7 @@ request_desc() {
   local k word extra='' out=''
   for k in IMAGE PATCHES_HASH MODEL_DIR WORKER_MODEL_DIR EXLR8_RELEASE EXLR8_DENSE EXLR8_SET_ID SERVED_NAME TP PARALLEL CONTEXT CONTEXT_MAX KV KV8_CODES KV_PAGES DENSE HEAD \
            DRAFTER DRAFTER_MODEL DFLASH2_DIR DRAFTER_BITS DSPARK_CONFIDENCE MTP_DRAFTS MTP_CONFIDENCE MTP_CAP \
-           MEMORY_RESERVE_GIB PROMPT_CACHE_GIB CACHE_FIRST HOST_CACHE_GIB PREFILL_REDUCE MESH_FAST VISION \
+           MEMORY_RESERVE_GIB PROMPT_CACHE_GIB CACHE_FIRST HOST_CACHE_GIB PREFILL_REDUCE MESH_FAST ROCE_RING VISION \
            VISION_MAX_IMAGES SERVE_EXTRA_ARGS SPLIT_QKVA DSA_INDEX_FAST KV_SPLIT SLOT_RESUME PF_EXPERTS_ONCE PF_QMMF2 PF_DOWN_FUSE; do
     out+="$k=${!k-};"
   done
@@ -235,7 +240,7 @@ declare -a PASS_ENV=()
 MANAGED_ENV=' HOME HF_HUB_OFFLINE CUDA_DEVICE_ORDER CUDA_VISIBLE_DEVICES TENSORFOLD_NO_UPDATE_CHECK TENSORFOLD_NO_LIVE
  TENSORFOLD_MEMORY_RESERVE_GIB TF_GLM_DENSE_BITS TF_GLM_HEAD_BITS TF_GLM_CLEAR_THINKING TF_GLM_RANK TF_GLM_WORLD TF_CUDA_DEVICE
  TF_KV_PAGES TF_GLM_CE_EXCHANGE TF_GLM_ABSORB_MMA TF_GLM_W8A8 TF_GLM_HOST_CACHE_GIB TENSORFOLD_PREFILL_SHARE TENSORFOLD_PREFILL_BUDGET TF_PROMPT_CACHE_FIRST
- TF_GLM_KV_SHARD TF_GLM_L2PF TF_EXTRA_EOS TF_THINK_OFF_SPLIT TF_ROCE TF_ROCE_MAX_KB TF_ROCE_HCA TF_BIN TF_REPO TF_REF TF_GLM_PREFILL_REDUCE
+ TF_GLM_KV_SHARD TF_GLM_L2PF TF_EXTRA_EOS TF_THINK_OFF_SPLIT TF_ROCE TF_ROCE_RING TF_ROCE_MAX_KB TF_ROCE_HCA TF_BIN TF_REPO TF_REF TF_GLM_PREFILL_REDUCE
  NCCL_COMM_ID NCCL_SOCKET_IFNAME NCCL_IB_HCA NCCL_IB_GID_INDEX NCCL_MIN_NCHANNELS NCCL_MAX_NCHANNELS
  NCCL_CROSS_NIC NCCL_IB_SUBNET_AWARE_ROUTING NCCL_P2P_DISABLE NCCL_SHM_DISABLE NCCL_IB_MERGE_NICS NCCL_IB_SUBNET_PREFIX_LEN
  NCCL_RUNTIME_CONNECT NCCL_CUMEM_ENABLE NCCL_CUMEM_HOST_ENABLE TF_GLM_ROCE_MESH TF_TP_KERNEL_IMAGE TF_TP_MASTER TF_TP_PORT
@@ -248,7 +253,7 @@ build_env_args() {
     -e "TF_GLM_DENSE_BITS=$(bits "$DENSE")" -e "TF_GLM_HEAD_BITS=$(bits "$HEAD")" -e "TF_GLM_CLEAR_THINKING=$CLEAR_THINKING"
     -e "TF_KV_PAGES=$KV_PAGES" -e "TF_GLM_CE_EXCHANGE=$CE_EXCHANGE" -e "TF_GLM_ABSORB_MMA=$ABSORB_MMA" -e "TF_GLM_W8A8=$W8A8"
     -e "TF_CUDA_DEVICE=0" -e "TF_GLM_WORLD=$TP" -e "NCCL_COMM_ID=$MASTER_ADDR:$NCCL_PORT"
-    -e "TF_GLM_PREFILL_REDUCE=$PREFILL_REDUCE" -e "TF_ROCE=0" -e "TF_ROCE_MAX_KB=$ROCE_MAX_KB"
+    -e "TF_GLM_PREFILL_REDUCE=$PREFILL_REDUCE" -e "TF_ROCE_MAX_KB=$ROCE_MAX_KB"
     -e "TF_BIN=$TF_BIN" -e "TENSORFOLD_PREFILL_SHARE=$PREFILL_SHARE")
   [[ -z "$HOST_CACHE_GIB" ]] || ENV_ARGS+=(-e "TF_GLM_HOST_CACHE_GIB=$HOST_CACHE_GIB")
   [[ -z "$PREFILL_BUDGET" ]] || ENV_ARGS+=(-e "TENSORFOLD_PREFILL_BUDGET=$PREFILL_BUDGET")
@@ -445,7 +450,7 @@ startup_report() {
 
 finish_start() {
   if [[ "$DRY_RUN" == 1 ]]; then
-    log "Poll every 5 s for up to $WAIT_TIMEOUT s (rank 0 listens once all six ranks have loaded and agreed):"
+    log "Poll every 5 s for up to $WAIT_TIMEOUT s (rank 0 listens once all $TP ranks have loaded and agreed):"
     plan curl --fail --silent --max-time 5 "$URL/health"
     [[ -z "${TENSORFOLD_API_KEY:-}" ]] || log '  (requests below carry Authorization: Bearer from TENSORFOLD_API_KEY; not shown)'
     plan curl --fail --silent --max-time 10 "$URL/v1/models"
@@ -491,7 +496,7 @@ REQUEST=$(request_desc)   # the settings as asked; a running server is reused on
 step 1 'Check all six Sparks: Linux aarch64, Docker, the NVIDIA runtime, memory, disk and ports'
 if [[ "$DRY_RUN" == 1 ]]; then
   log '[I_DRY_RUN] Plan only: nothing is built, started, downloaded, sent or changed. The links below are probed read-only.'
-  log "Check Linux aarch64, docker group access and the NVIDIA runtime here and on the five workers over ssh; a GB10 on each;"
+  log "Check Linux aarch64, docker group access and the NVIDIA runtime here and on the $((TP - 1)) workers over ssh; a GB10 on each;"
   log "$MIN_AVAIL_GIB GiB available on each; disk for what is missing; port $PORT on $HOST and $NCCL_PORT-$((NCCL_PORT + 1)) here."
   if [[ "$MODE" == restart ]]; then DRY_RUN=1 "$REPO_ROOT/stop.sh"; fi
   tp6_probe_workers
@@ -578,7 +583,7 @@ fi
 
 check_weights_access
 
-step 2 "Build the TensorFold native image with $PATCH_COUNT engine patches for sm_$SM, and send it to the five workers"
+step 2 "Build the TensorFold native image with $PATCH_COUNT engine patches for sm_$SM, and send it to the $((TP - 1)) workers"
 prepare_image
 tp6_ship_image
 
@@ -587,7 +592,7 @@ prepare_weights
 model_overlay
 [[ "$EFFORT_AFTER_DOWNLOAD" == 0 ]] || effort_template
 
-step 4 'Find the links on the switch, and mount the weights on the workers'
+step 4 "Find the links on $FABRIC_DESC, and mount the weights on the workers"
 detect_links
 if [[ "$DRY_RUN" != 1 ]]; then
   fabric_status
@@ -599,7 +604,11 @@ if [[ "$DRY_RUN" != 1 ]]; then
 fi
 tp6_prepare_worker_weights
 
-step 5 "Start ranks 5, 4, 3, 2 and 1 on $(whost 5), $(whost 4), $(whost 3), $(whost 2) and $(whost 1), then rank 0 here"
+if (( TP == 4 )); then
+  step 5 "Start ranks 3, 2 and 1 on $(whost 3), $(whost 2) and $(whost 1), then rank 0 here"
+else
+  step 5 "Start ranks 5, 4, 3, 2 and 1 on $(whost 5), $(whost 4), $(whost 3), $(whost 2) and $(whost 1), then rank 0 here"
+fi
 ATTEMPT=1
 launch "$CTX"
 
@@ -643,6 +652,13 @@ fi
 tp6_start_memguard
 finish_start
 if [[ "$DRY_RUN" != 1 ]]; then
+  # ROCE_RING: a rank logs the line once both neighbours answered; one rank without it puts all four back on NCCL.
+  if [[ "$FABRIC" == ring && "$ROCE_RING" == 1 ]]; then
+    up=$(grep -l 'RoCE ring all-gather: rank' "$RUN_LOG_DIR"/rank*.log 2>/dev/null | wc -l) || true
+    if (( up == TP )); then log "[I_ROCE] The RoCE ring all-gather is up on all $TP ranks."; else
+      warn W_ROCE "The RoCE ring all-gather is up on $up of $TP ranks, so NCCL carries every all-gather (slower decode). See 'RoCE ring' in $RUN_LOG_DIR/rank*.log; ROCE_RING=0 starts without it."
+    fi
+  fi
   if [[ "$CONTEXT" == auto ]]; then
     remember_context "$FIT_KEY" "$CTX"
     log "Context: $CTX tokens (kept for the next start with these settings; delete $FIT_FILE to probe again)."

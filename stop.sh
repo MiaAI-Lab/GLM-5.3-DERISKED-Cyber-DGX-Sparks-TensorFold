@@ -59,7 +59,13 @@ for i in $(worker_ids); do
   rc=0; wssh_n "$i" docker container inspect "$CONTAINER_NAME" >/dev/null 2>&1 || rc=$?
   if (( rc == 0 )); then there[i]=1
   elif (( rc == 124 || rc == 137 || rc == 255 )); then
-    dead[i]=1; warn W_WORKER "Rank $i's Spark $(whost "$i") gave no answer within $REMOTE_TIMEOUT s (ssh/docker); it is skipped."
+    # A shorter run (TP6_RANKS=4) still lists WORKER4/WORKER5 so prepare.sh's check passes. Those
+    # targets are not Sparks this start uses, so an unanswered probe must not fail the stop.
+    if [[ "${TP6_RANKS:-6}" =~ ^[1-9][0-9]*$ ]] && (( i >= TP6_RANKS )); then
+      warn W_WORKER "Rank $i ($(whost "$i")) is past TP6_RANKS=${TP6_RANKS} and did not answer; not counted."
+    else
+      dead[i]=1; warn W_WORKER "Rank $i's Spark $(whost "$i") gave no answer within $REMOTE_TIMEOUT s (ssh/docker); it is skipped."
+    fi
   fi
 done
 dead_ranks=$(for i in $(worker_ids); do (( dead[i] )) && printf '%s ' "$i"; done; true)
@@ -153,6 +159,9 @@ for i in $(worker_ids); do wssh_n "$i" sh -c 'rm -f "$HOME/.cache/aevonix-glm53/
 left=''
 [[ -z "$( { docker ps -aq --filter "name=^${CONTAINER_NAME}\$"; docker ps -aq --filter label=tf.recipe=glm53-nvfp4; } 2>/dev/null)" ]] || left+="$(hostname -s) "
 for i in $(worker_ids); do
+  # Spare slots of a shorter run are not Sparks this recipe started. Skip them before the probe,
+  # or an unanswered dummy (WORKER4/WORKER5 at TP4) fails the stop that just cleared the real ranks.
+  [[ "${TP6_RANKS:-6}" =~ ^[1-9][0-9]*$ ]] && (( i >= TP6_RANKS )) && continue
   (( dead[i] )) && continue
   if (( ${foreign[i]:-0} )); then   # another recipe's container of the same name: only this recipe's label counts
     ids=$(wssh_n "$i" sh -c "docker ps -aq --filter label=tf.recipe=glm53-nvfp4" 2>/dev/null) \

@@ -156,6 +156,12 @@ ROCE_MAX_KB="${ROCE_MAX_KB:-4096}"               # TF_ROCE_MAX_KB, the largest s
 # 36 us against NCCL's 52 / 80 / 86; decode prose 25.9 -> 28.1, code 36.3 -> 39.5 tok/s (2026-11-13). Every rank
 # brings it up and passes a probe gather or all stay on NCCL. MESH_MAX_KB: the largest shard (TF_TP_MAILBOX_MAX_KB).
 ROCE_MESH="${ROCE_MESH:-1}"
+# ROCE_RING (four Sparks cabled as a ring, ./start-switchless.sh): the engine's RoCE ring all-gather (engine patch 0108,
+# zig/src/cuda/roce_ring.zig) carries a decode window's all-gathers and the drafter's: each rank writes its shard to
+# both neighbours, who relay it to the rank across. NCCL keeps the prompt exchanges. Same bytes in the same places:
+# 12 of 12 replies identical. Ring, 196,608 tokens, 2,190 MHz (2026-11-29): decode prose 23.6 -> 25.1, code 36.6 ->
+# 39.2 tok/s; a 2-row verify 65.8 -> 60.9 ms. Every rank brings it up or all four stay on NCCL. 0: NCCL only.
+ROCE_RING="${ROCE_RING:-1}"
 NSYS_DIR="${NSYS_DIR:-/opt/nvidia/nsight-systems/2025.3.2}" # RANK0_NSYS=1 mounts it into rank 0 (diagnosis only)
 MESH_MAX_KB="${MESH_MAX_KB:-512}"
 # MESH_FAST: the mesh kernel's fast path (TF_TP_ROCE_FAST: its own pollers, staggered posts). Bit-exact; decode
@@ -213,6 +219,12 @@ WORKER2="${WORKER2:-}"                           # rank 2's ssh target (e.g. mia
 WORKER3="${WORKER3:-}"                           # rank 3's ssh target (e.g. mia@spark4)
 WORKER4="${WORKER4:-}"                           # rank 4's ssh target (e.g. mia@spark5)
 WORKER5="${WORKER5:-}"                           # rank 5's ssh target (e.g. mia@spark6)
+# On a ring (./start-switchless.sh): FABRIC_PEER<i> is worker i's address on a neighbour's subnet (a routed address,
+# or an address on lo the Sparks route between them) for a worker across the ring, so its NFS mount goes out that
+# cable; unset, the worker's ssh address is used (right for a direct neighbour). RING_GRAPH=0: NCCL picks its own
+# devices instead of the ring's per-rank graph files.
+FABRIC_PEER="${FABRIC_PEER:-}"
+RING_GRAPH="${RING_GRAPH:-1}"
 # NCCL_COMM_ID's address at TP=6 and the ranks' lines to rank 0: an address of this Spark every worker reaches (auto:
 # what this Spark's host name resolves to, else its first address). The Spark across the ring reaches it through a
 # neighbour. SOCKET_IFNAME: NCCL's bootstrap netdev on every rank (auto: each Spark's default-route netdev, the LAN).

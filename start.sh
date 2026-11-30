@@ -9,13 +9,17 @@
 #
 # Usage: ./start.sh [restart]   (./stop.sh stops it; DRY_RUN=1 ./start.sh prints the links it finds and every
 # rank's command, and changes nothing)
+# Four Sparks cabled as a ring without a switch: ./start-switchless.sh (same options).
 set -euo pipefail
 case "${1:-}" in
   help|-h|--help) awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; exit 0 ;;
 esac
 [[ "${TP6_RANKS:-4}" == 4 ]] \
   || { echo "[E_CONFIG] ./start.sh runs four Sparks, and TP6_RANKS=$TP6_RANKS is exported: unset it, or use ./start-tp6.sh." >&2; exit 1; }
-export TP6_RANKS=4 TP6_START=./start.sh
+# The fabric: a switch (default) or, through ./start-switchless.sh, four Sparks cabled as a ring without one.
+export FABRIC_EXPECT="${FABRIC_EXPECT:-mesh}"
+if [[ "$FABRIC_EXPECT" == ring ]]; then export TP6_START=./start-switchless.sh TP6_RANKS=4
+else export TP6_START=./start.sh TP6_RANKS=4; fi
 _start_fmt=${MODEL_FORMAT:-k4}
 if [[ ( "$_start_fmt" == k4 || "$_start_fmt" == derisked ) && -z "${MODEL_DIR:-}" && -z "${HF_CACHE_DIR:-}" ]]; then
   # The checkpoint (scripts/config.sh): K4 by default, or the DERISKED lane (DERISKED_DIR when it holds it,

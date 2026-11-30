@@ -66,6 +66,35 @@ The code rows ran with different sampling settings, so they do not compare with 
 stack keeps replies bit-identical to the build without it (checked on both checkpoints; see
 the [changelog](CHANGELOG.md)).
 
+### Four Sparks cabled as a ring (no switch)
+
+Four Sparks with two CX7 ports each need no switch if they are cabled as a ring: this Spark to rank 1 to rank 2 to
+rank 3 and back, one subnet per cable. `./start-switchless.sh` is `./start.sh` for that fabric: `scripts/tp6.sh`
+detects the ring, refuses a start when `WORKER`, `WORKER2` and `WORKER3` are not in its order, and writes every rank
+an NCCL graph file so each ring channel runs over a cable. NCCL runs its ring algorithm and the ranks across the ring
+are reached through a neighbour. Beyond the switch start, a ring needs:
+
+- `WORKER`, `WORKER2`, `WORKER3` in the ring's order from this Spark, each an address its neighbour reaches.
+- `FABRIC_PEER<i>` for a worker across the ring: its address on a neighbour's subnet, so the worker's NFS mount of
+  this Spark's checkpoint goes out that cable (for example rank 2's address on the subnet it shares with rank 3).
+- `MASTER_ADDR`: an address of this Spark every worker reaches for NCCL's bootstrap. `./start-switchless.sh` falls
+  back to this Spark's Tailscale IPv4 when the LAN does not carry between two Sparks.
+- This Spark's NFS export of the checkpoint and drafter paths to the workers' addresses on their routes here.
+- `ROCE_MESH` stays off: its one-shot writes go to every peer, and no cable reaches the ranks across a ring.
+- `ROCE_RING=1` (default): the engine's RoCE ring all-gather (patch 0108) carries the decode all-gathers, each rank
+  writing to both neighbours, who relay to the rank across. NCCL carries the prompt exchanges. `ROCE_RING=0` leaves
+  every collective on NCCL.
+
+The TP4 numbers above were measured on a switch. On the ring, measured with `scripts/tests/bench.py` at a
+196,608-token window, GPU clocks ~2,190 MHz (2026-11-29, Derisked):
+
+| | prefill 9.4K / 37K tok/s | decode prose / code tok/s |
+| --- | --- | --- |
+| `ROCE_RING=0` (NCCL carries everything) | 1,292 / 1,329 | 23.6 / 36.6 |
+| **`ROCE_RING=1`** (default) | 1,281 / 1,328 | **25.1 / 39.2** |
+
+Replies are identical with it on and off (12 of 12).
+
 ### TP6 (six Sparks)
 
 `TP6_RANKS=6 ./start-tp6.sh` (K4) or `TP6_RANKS=6 MODEL_FORMAT=derisked ./start-tp6.sh`, measured with sparkDash:
@@ -282,7 +311,8 @@ stream.
 ## Known limits
 
 - **One stream by default on four Sparks.** Memory on spark1 is the limit (see "Memory"); six Sparks serve four.
-- **Switch only.** All Sparks must share one RoCE subnet.
+- **A switch, or four Sparks cabled as a ring.** On a switch all Sparks share one RoCE subnet (`./start.sh`); a ring
+  is exactly four Sparks, one subnet per cable (`./start-switchless.sh`). Other cablings are refused.
 - **`KV_SHARD=1` is TP2-only** in this engine; leave it unset.
 - **Six Sparks are not an upstream-supported width.** They work here (`./start-tp6.sh`), mainly for `nvfp4`.
 
