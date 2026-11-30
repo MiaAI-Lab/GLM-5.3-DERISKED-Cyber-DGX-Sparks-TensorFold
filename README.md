@@ -311,7 +311,8 @@ stream.
 ## Known limits
 
 - **One stream by default on four Sparks.** Memory on spark1 is the limit (see "Memory"); six Sparks serve four.
-- **Switch only.** All Sparks must share one RoCE subnet.
+- **A switch, or four Sparks cabled as a ring.** On a switch all Sparks share one RoCE subnet (`./start.sh`); a ring
+  is exactly four Sparks, one subnet per cable (`./start-switchless.sh`). Other cablings are refused.
 - **`KV_SHARD=1` is TP2-only** in this engine; leave it unset.
 - **Six Sparks are not an upstream-supported width.** They work here (`./start-tp6.sh`), mainly for `nvfp4`.
 
