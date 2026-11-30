@@ -453,7 +453,8 @@ tp6_rank_env() {
   else
     RANK_ENV+=(-e TF_ROCE=0)
   fi
-  [[ "${KV:-}" == fp8 && "${KV8_CODES:-int8}" == int8 ]] && RANK_ENV+=(-e TF_GLM_KV8_INT8=1)
+  [[ "${KV:-}" == fp8 && "${KV8_CODES:-int8}" =~ ^(int8|q5)$ ]] && RANK_ENV+=(-e TF_GLM_KV8_INT8=1)
+  [[ "${KV:-}" == fp8 && "${KV8_CODES:-int8}" == q5 ]] && RANK_ENV+=(-e TF_GLM_KV5=1)
   # REQUEST includes these switches, so each rank must receive them; explicit user rank overrides remain last.
   for kv in "${!RANK_SWITCHES[@]}"; do RANK_ENV+=(-e "$kv=${RANK_SWITCHES[$kv]}"); done
   for kv in "${RANK_EXTRA_ENV_ARGS[@]}"; do RANK_ENV+=(-e "$kv"); done
