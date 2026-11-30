@@ -1,0 +1,355 @@
+From: Javier <jvr0x@proton.me>
+Subject: [PATCH 243/244] glm cuda: TF_GLM_L2PF policy bit 21, each site reads the window's next weights until the next site forks
+
+Policy bit 21 (l2pf_v4, the bit U3d kw_overlap reserved and never built): TF_GLM_L2PF's sites with what the window
+reads next on the path it takes, in read order, at their own rate (250 GB/s), each read until the next site forks
+instead of stopping at its gather's end. It stands in for bits 16 and 29 where asked. Reads weight memory into L2
+and writes nothing.
+
+---
+diff --git a/zig/src/families/glm/cuda_forward.zig b/zig/src/families/glm/cuda_forward.zig
+index 15040cbb4..074691847 100644
+--- a/zig/src/families/glm/cuda_forward.zig
++++ b/zig/src/families/glm/cuda_forward.zig
+@@ -352,6 +352,35 @@ pub const Forward = struct {
+         return f.m.glue.l2_epoch;
+     }
+ 
++    /// Policy bit 21 (l2pf_v4): the prefetch's path tables at their own rate, where loaded and asked for; it stands
++    /// in for bits 16 and 29 on this forward.
++    pub fn prefetchV4(f: *const Forward) ?cuda.Function {
++        const p = f.prefetch() orelse return null;
++        return if (@import("policy.zig").on(f.policy, .l2pf_v4) and p.hasV4()) f.m.glue.l2_paced_stop else null;
++    }
++
++    /// Whether a decode window of `rows` takes layer `a`'s [q_a | kv_a] slices and their gather (splitProj's rule).
++    fn splitFits(f: *const Forward, r: Rank, a: dsa_block.Layer, rows: usize) bool {
++        if (!splitWanted(r.b.prefill, a.dec_n, f.ranks.len, f.policy)) return false;
++        const n = switch (f.exchange) {
++            .local => return false,
++            .nccl => |x| x,
++        };
++        const m = n.mesh orelse return false;
++        const world = r.w.share.world;
++        const sbytes = rows * a.dec_cw * 2;
++        return m.fits(sbytes) and world * sbytes <= world * r.b.rows * r.w.config.hidden * 4;
++    }
++
++    /// splitFits for layer `j` of rank `r` (false past the last layer or off the DSA mixer).
++    fn splitAt(f: *const Forward, r: Rank, j: usize, rows: usize) bool {
++        if (j >= r.w.layers.len) return false;
++        return switch (r.w.layers[j].mixer) {
++            .mla => |a| f.splitFits(r, a, rows),
++            else => false,
++        };
++    }
++
+     pub fn set(f: *const Forward) glue.Set {
+         return .{ .glue = &f.m.glue, .index = if (f.m.index) |*x| x else null, .mm = if (f.m.tiled) &f.m.mm else null, .packs = f.m.packs, .prompt = f.ranks[0].b.prefill, .linear = .{ .lane = &f.m.lane }, .copy_rows = f.m.copy_rows, .absorb_mma = f.absorb_mma and f.ranks[0].b.prefill, .dsel = f.m.dsel, .pdl_hc = f.m.mm.chain.hc and !f.ranks[0].b.prefill, .pdl_moe = f.m.mm.chain.moe and !f.ranks[0].b.prefill, .pdl_dsa = policy_mod.on(f.policy, .dsa_pdl) and !f.ranks[0].b.prefill, .hc_split = f.m.hc_split, .hc_part = f.m.hc_part, .dscore = if (f.m.dscore) |*x| x else null, .policy = f.policy | f.m.index_boot, .x8 = if (f.m.x8) |*x| x else null };
+     }
+@@ -473,7 +502,7 @@ pub const Forward = struct {
+                     if (b.prefill) try x.prompt(k, f.stream, a, st.caches[di], b.dsa, b.normed, c.hidden, rows, st.pos_dev, st.pos, nch, b.part_rows, done, di, nx) else try x.decode(k, f.stream, a, st.caches[di], b.dsa, b.normed, c.hidden, rows, st.pos_dev, st.pos, nch, b.part_rows, done, di);
+                 } else if (kv_attn.wanted(f, r)) try kv_attn.single(f, r, a, di, rows, nch, k) else {
+                     const done = try f.splitProj(r, a, rows, l.index);
+-                    try dsa_block.bodyPre(k, f.stream, a, st.caches[di], b.dsa, b.normed, c.hidden, rows, st.pos_dev, st.pos, nch, b.part_rows, if (f.prefetch()) |pf| .{ .l2 = pf, .layer = l.index, .v2 = f.prefetchV2(), .epoch = f.l2Epoch() } else null, done);
++                    try dsa_block.bodyPre(k, f.stream, a, st.caches[di], b.dsa, b.normed, c.hidden, rows, st.pos_dev, st.pos, nch, b.part_rows, if (f.prefetch()) |pf| .{ .l2 = pf, .layer = l.index, .v2 = f.prefetchV2(), .epoch = f.l2Epoch(), .v4 = f.prefetchV4(), .v4_epoch = f.m.glue.l2_epoch, .split = done } else null, done);
+                 }
+                 if (out) |o| try dsa_block.fill(f.set(), f.stream, a, b.dsa, 0, rows, o);
+             },
+@@ -489,17 +518,18 @@ pub const Forward = struct {
+             .local => return false,
+             .nccl => |x| x,
+         };
+-        const m = n.mesh orelse return false;
+-        const world = r.w.share.world;
+         const sbytes = rows * a.dec_cw * 2;
+-        if (!m.fits(sbytes) or world * sbytes > world * r.b.rows * r.w.config.hidden * 4) return false;
++        if (!f.splitFits(r, a, rows)) return false;
+         const base = r.b.gathered;
+         const mine = base + r.w.share.rank * sbytes;
+         try projection.matmul(f.set(), f.stream, a.proj_dec, r.b.normed, r.w.config.hidden, mine, r.b.dsa.mm_part, rows, a.dec_n, a.dims, false);
+-        const v2 = f.prefetchV2(); // policy bit 16: site q (the indexer's and kv_b's next weights) beside this gather
++        const v4 = f.prefetchV4(); // policy bit 21: its site q, ahead of bit 16's
++        const v2 = if (v4 == null) f.prefetchV2() else null; // policy bit 16: site q (the indexer's and kv_b's next weights) beside this gather
++        if (v4) |sf| try f.prefetch().?.forkV4(f.stream, j, .q, sf, f.m.glue.l2_epoch, true);
+         if (v2) |sf| try f.prefetch().?.forkV2(f.stream, j, .q, sf);
+-        try m.allGatherBytes(mine, base, sbytes, f.stream.handle);
++        try n.mesh.?.allGatherBytes(mine, base, sbytes, f.stream.handle);
+         if (v2 != null) try f.prefetch().?.stopV3(f.stream, f.l2Epoch());
++        if (v4 != null and !f.prefetch().?.k4.next) try f.prefetch().?.stopV3(f.stream, f.m.glue.l2_epoch);
+         const total = a.q_lora + a.rowW();
+         var u: cuda.Args = .{};
+         inline for (.{ base, r.b.dsa.dp, @as(c_int, @intCast(rows)), @as(c_int, @intCast(a.dec_cw)), @as(c_int, @intCast(total)), @as(i64, @intCast(total)) }) |v| u.add(v);
+@@ -1155,7 +1185,9 @@ pub const Forward = struct {
+         const c = &f.ranks[0].w.config;
+         const D = c.hidden;
+         const pf = f.prefetch();
+-        const v2 = f.prefetchV2();
++        const v4 = f.prefetchV4(); // policy bit 21, ahead of bits 16 and 29
++        const v2 = if (v4 == null) f.prefetchV2() else null;
++        const v4_gather = v4 != null and !pf.?.k4.next; // bit 21's sites stop at their gather's end
+         if (f.taps != null and f.taps.?.dsa == 0) return error.DsaTaps; // DFlash2's 4-stream taps: not this stream
+         if (f.dsaHalves(R)) {
+             if (f.slicesFor(R)) |sr| return f.wholeDsaSlices(R, sr); // TF_GLM_NEON_SLICES=1 only
+@@ -1164,6 +1196,7 @@ pub const Forward = struct {
+         var di: usize = 0;
+         for (f.ranks[0].w.layers, 0..) |_, j| {
+             prof_mod.context(f.prof, j, null, .mixer);
++            const split = v4 != null and f.splitAt(f.ranks[0], j, R);
+             for (f.ranks) |r| {
+                 const l = r.w.layers[j];
+                 const b = r.b;
+@@ -1171,9 +1204,10 @@ pub const Forward = struct {
+                 if (r.segs.len > 0) try shared.mixer(f, r, l, 0, di, R, slot(r, R)) else try f.mixer(r, l, 0, di, R, @min(latent.chunksFor(r.st.pos + R), r.b.nch), f.slotDsa(r, R));
+             }
+             if (f.prof) |p| p.mark(f.stream, .mla);
+-            if (pf) |p| if (v2) |sf| try p.forkV2(f.stream, j, .f, sf) else try p.fork(f.stream, j, .f);
++            if (pf) |p| if (v4) |sf| try p.forkV4(f.stream, j, .f, sf, f.m.glue.l2_epoch, split) else if (v2) |sf| try p.forkV2(f.stream, j, .f, sf) else try p.fork(f.stream, j, .f);
+             try f.reduceDsa(R);
+             if (v2 != null) try pf.?.stopV3(f.stream, f.l2Epoch());
++            if (v4_gather) try pf.?.stopV3(f.stream, f.m.glue.l2_epoch);
+             try f.hdump(j, 0, R);
+             prof_mod.context(f.prof, j, null, .ffn);
+             for (f.ranks) |r| {
+@@ -1183,9 +1217,10 @@ pub const Forward = struct {
+                 try f.ffn(r, l, R, f.slotDsa(r, R));
+             }
+             if (f.prof) |p| p.mark(f.stream, if (f.ranks[0].w.layers[j].ffn == .dense) .dense else .shared);
+-            if (pf) |p| if (v2) |sf| try p.forkV2(f.stream, j, .n, sf) else try p.fork(f.stream, j, .n);
++            if (pf) |p| if (v4) |sf| try p.forkV4(f.stream, j, .n, sf, f.m.glue.l2_epoch, f.splitAt(f.ranks[0], j + 1, R)) else if (v2) |sf| try p.forkV2(f.stream, j, .n, sf) else try p.fork(f.stream, j, .n);
+             try f.reduceDsa(R);
+             if (v2 != null) try pf.?.stopV3(f.stream, f.l2Epoch());
++            if (v4_gather) try pf.?.stopV3(f.stream, f.m.glue.l2_epoch);
+             try f.hdump(j, 1, R);
+             if (f.prof) |p| p.mark(f.stream, .gather_b);
+             // DSpark's taps: the layer's whole residual rows (decode never scatters; a prompt's scatter path gathers
+@@ -1196,6 +1231,7 @@ pub const Forward = struct {
+                 .mla => di += 1,
+             }
+         }
++        if (v4 != null and !v4_gather) try pf.?.stopV3(f.stream, f.m.glue.l2_epoch); // the last site ends with the window
+         if (pf) |p| try p.join(f.stream);
+     }
+ 
+diff --git a/zig/src/families/glm/cuda_l2pf.zig b/zig/src/families/glm/cuda_l2pf.zig
+index e165bbd74..003486831 100644
+--- a/zig/src/families/glm/cuda_l2pf.zig
++++ b/zig/src/families/glm/cuda_l2pf.zig
+@@ -49,7 +49,7 @@ pub const Site = enum(u2) { n, f, o, q }; // q: policy bit 16's site beside the
+ /// One site's rows of the table and their bytes.
+ pub const Span = struct { at: u32 = 0, rows: u32 = 0, bytes: u64 = 0 };
+ 
+-const max_sources = 8;
++const max_sources = 12;
+ 
+ const Sources = struct {
+     ptrs: [max_sources]u64 = undefined,
+@@ -193,6 +193,78 @@ pub fn tableV2(gpa: std.mem.Allocator, bufs: []const cuda.DeviceBuffer, layers:
+     return true;
+ }
+ 
++/// Policy bit 21 (l2pf_v4): bit 16's sites with what each window reads next in the order it reads it, for the path the
++/// window takes. `split` (the [q_a | kv_a] slices and their gather): n the next layer's proj_dec then q_b, q (beside
++/// that gather) the indexer's wq_b and [wk | weights_proj], kv_b's wk then wv. Replicated (no gather there, so no
++/// site q): n the next layer's proj, q_b and then what q reads on the split path. o and f as bit 16.
++fn sourcesV4(layers: []const weights.Layer, head: projection.Proj, j: usize, site: Site, split: bool) Sources {
++    var s: Sources = .{};
++    switch (site) {
++        .n => {
++            if (j + 1 == layers.len) {
++                s.proj(head);
++                return s;
++            }
++            switch (layers[j + 1].mixer) {
++                .mla => |a| if (split and a.dec_n > 0) {
++                    s.proj(a.proj_dec);
++                    s.proj(a.q_b);
++                } else {
++                    s.proj(a.proj);
++                    s.proj(a.q_b);
++                    s.proj(a.index.qb);
++                    s.proj(a.index.kw);
++                    s.add(a.wk);
++                    s.add(a.wv);
++                },
++                else => return sources(layers[j + 1], .n),
++            }
++        },
++        .q => switch (layers[j].mixer) {
++            .mla => |a| if (split and a.dec_n > 0) {
++                s.proj(a.index.qb);
++                s.proj(a.index.kw);
++                s.add(a.wk);
++                s.add(a.wv);
++            },
++            else => {},
++        },
++        .f, .o => return sourcesV2(layers, head, j, site),
++    }
++    return s;
++}
++
++/// Bit 21's knobs (each rank reads the same environment): the paced rate, each site's budget, and whether a site
++/// reads until the next one forks (1) or stops where bit 16's does (0: at its gather's end, o before expand_v).
++pub const Knobs4 = struct {
++    pace_gbps: u32 = 250, // TF_GLM_L2PF4_PACE
++    mb: [5]u32 = .{ 16, 13, 20, 16, 40 }, // TF_GLM_L2PF4_MB=n,f,o,q,n on the replicated path, in MiB
++    next: bool = true, // TF_GLM_L2PF4_NEXT
++
++    pub fn read() Knobs4 {
++        var k: Knobs4 = .{};
++        if (std.c.getenv("TF_GLM_L2PF4_PACE")) |v| k.pace_gbps = @max(1, std.fmt.parseInt(u32, std.mem.span(v), 10) catch k.pace_gbps);
++        if (std.c.getenv("TF_GLM_L2PF4_NEXT")) |v| k.next = !std.mem.eql(u8, std.mem.span(v), "0");
++        if (std.c.getenv("TF_GLM_L2PF4_MB")) |v| {
++            var it = std.mem.splitScalar(u8, std.mem.span(v), ',');
++            for (&k.mb) |*m| m.* = @max(1, std.fmt.parseInt(u32, it.next() orelse break, 10) catch m.*);
++        }
++        return k;
++    }
++};
++
++/// Bit 21's table for one path: four sites a layer (n, f, o, q) from sourcesV4, each within its own budget.
++pub fn tableV4(gpa: std.mem.Allocator, bufs: []const cuda.DeviceBuffer, layers: []const weights.Layer, head: projection.Proj, k: Knobs4, split: bool, rows: *std.ArrayList([2]i64), spans: []Span) !bool {
++    std.debug.assert(spans.len == layers.len * 4);
++    for (layers, 0..) |_, j| for ([_]Site{ .n, .f, .o, .q }) |site| {
++        const sp = &spans[j * 4 + @backingInt(site)];
++        sp.* = .{ .at = @intCast(rows.items.len) };
++        const mb = k.mb[if (site == .n and !split) 4 else @backingInt(site)];
++        if (!try fill(gpa, bufs, sourcesV4(layers, head, j, site, split), @as(u64, mb) << 20, rows, sp, j, site)) return false;
++    };
++    return true;
++}
++
+ /// l2pf.take: the bytes of each of `sizes` in order within `budget`, 16-byte multiples, the last one's head, 0 past it.
+ pub fn take(sizes: []const u64, budget: u64, out: []u64) void {
+     var left = budget;
+@@ -249,6 +321,10 @@ pub const L2pf = struct {
+     spans2: []Span = &.{},
+     stop: ?cuda.DeviceBuffer = null,
+     epoch: *u32 = undefined,
++    // policy bit 21 (l2pf_v4): its knobs and one table a path ([0] replicated [q_a | kv_a], [1] the split slices)
++    k4: Knobs4 = .{},
++    rows4: [2]?cuda.DeviceBuffer = .{ null, null },
++    spans4: [2][]Span = .{ &.{}, &.{} },
+ 
+     /// Built after the weights load and tile (tiling moves packed linears); null when a source is not a buffer.
+     pub fn init(gpa: std.mem.Allocator, d: *const cuda.Driver, w: *const weights.Weights, o: Options) !?L2pf {
+@@ -296,6 +372,23 @@ pub const L2pf = struct {
+             p.stop = try cuda.DeviceBuffer.fromHost(d, std.mem.asBytes(&[_]u32{ 0, 0, 0, 0 }));
+             std.log.info("TF_GLM_L2PF policy bit 16 table: {d} rows, {d} MiB a decode window", .{ host2.items.len, t2 >> 20 });
+         }
++        if (p.stop != null) {
++            p.k4 = Knobs4.read();
++            for ([_]bool{ false, true }, 0..) |split, t| {
++                const spans4 = try gpa.alloc(Span, w.layers.len * 4);
++                var host4: std.ArrayList([2]i64) = .empty;
++                defer host4.deinit(gpa);
++                if (!try tableV4(gpa, w.buffers.items, w.layers, w.head, p.k4, split, &host4, spans4) or host4.items.len == 0) {
++                    gpa.free(spans4);
++                    continue;
++                }
++                var t4: u64 = 0;
++                for (spans4) |sp| t4 += sp.bytes;
++                p.rows4[t] = try cuda.DeviceBuffer.fromHost(d, std.mem.sliceAsBytes(host4.items));
++                p.spans4[t] = spans4;
++                std.log.info("TF_GLM_L2PF policy bit 21 table ({s}): {d} rows, {d} MiB a decode window, {d} GB/s, sites read {s}", .{ if (split) "split" else "replicated", host4.items.len, t4 >> 20, p.k4.pace_gbps, if (p.k4.next) "to the next site" else "to their gather's end" });
++            }
++        }
+         return p;
+     }
+ 
+@@ -309,6 +402,8 @@ pub const L2pf = struct {
+         if (p.rows2) |*b| b.free();
+         if (p.stop) |*b| b.free();
+         if (p.spans2.len > 0) p.gpa.free(p.spans2);
++        for (&p.rows4) |*r| if (r.*) |*b| b.free();
++        for (p.spans4) |sp| if (sp.len > 0) p.gpa.free(sp);
+         p.gpa.destroy(p.epoch);
+         for (&p.mods) |*m| m.unload();
+         p.gpa.free(p.spans);
+@@ -371,6 +466,34 @@ pub const L2pf = struct {
+         try cuda.launch.launch(p.segments, .{ .grid = .{ .x = grid }, .block = .{ .x = 128 } }, p.side, &a);
+     }
+ 
++    /// Policy bit 21's tables loaded (both paths).
++    pub fn hasV4(p: *const L2pf) bool {
++        return p.rows4[0] != null and p.rows4[1] != null;
++    }
++
++    /// Policy bit 21's site `site` of layer `j` on the path the window takes there (`split`): paced at its own rate
++    /// and stoppable. With `next` knob on, the site before it ends here (by `epoch_fn`, glue.l2_epoch), so the side
++    /// stream reads this site's weights from this point of `main` and nothing stale stands ahead of them.
++    pub fn forkV4(p: *const L2pf, main: cuda.Stream, j: usize, site: Site, stop_fn: cuda.Function, epoch_fn: cuda.Function, split: bool) !void {
++        const t = @intFromBool(split);
++        const rows = p.rows4[t] orelse return;
++        if (j * 4 >= p.spans4[t].len) return;
++        const sp = p.spans4[t][j * 4 + @backingInt(site)];
++        if (p.k4.next) try p.stopV3(main, epoch_fn);
++        if (sp.rows == 0) return;
++        try p.fork_ev.record(main);
++        try p.side.wait(p.fork_ev);
++        var a: cuda.Args = .{};
++        a.add(rows.ptr + @as(u64, sp.at) * 16);
++        a.add(@as(c_int, @intCast(sp.rows)));
++        a.add(chunk);
++        p.epoch.* +%= 1;
++        a.add(@as(u64, @max(1, (chunk + p.k4.pace_gbps / 2) / p.k4.pace_gbps)));
++        a.add(p.stop.?.ptr);
++        a.add(p.epoch.*);
++        try cuda.launch.launch(stop_fn, .{ .grid = .{ .x = p.o.ctas }, .block = .{ .x = 32 } }, p.side, &a);
++    }
++
+     /// Policy bit 16: the gather beside the last paced site has ended on `main`; that site stops prefetching.
+     pub fn stopV2(p: *const L2pf, main: cuda.Stream) !void {
+         return p.stopV3(main, null);
+@@ -402,14 +525,22 @@ pub const At = struct {
+     layer: usize,
+     v2: ?cuda.Function = null, // policy bit 16: its table (glue.l2_paced_stop)
+     epoch: ?cuda.Function = null, // policy bit 29 (neon #5, with bit 16): site o paced, stopped after the attention by this kernel
++    v4: ?cuda.Function = null, // policy bit 21: its table and rate (glue.l2_paced_stop), ahead of bits 16 and 29
++    v4_epoch: ?cuda.Function = null, // bit 21's stops (glue.l2_epoch)
++    split: bool = false, // bit 21: the window takes the layer's [q_a | kv_a] slices
+ 
+     pub fn fork(at: At, main: cuda.Stream) !void {
++        if (at.v4) |f| return at.l2.forkV4(main, at.layer, .o, f, at.v4_epoch.?, at.split);
+         if (at.v2) |f| return at.l2.forkV3(main, at.layer, .o, f, at.epoch != null);
+         return at.l2.fork(main, at.layer, .o);
+     }
+ 
+-    /// Bit 29: the attention has run; site o stops before expand_v.
++    /// Bit 29: the attention has run; site o stops before expand_v (bit 21: unless its sites read to the next one).
+     pub fn stop(at: At, main: cuda.Stream) !void {
++        if (at.v4 != null) {
++            if (!at.l2.k4.next) try at.l2.stopV3(main, at.v4_epoch);
++            return;
++        }
+         if (at.v2 != null) if (at.epoch) |f| try at.l2.stopV3(main, f);
+     }
+ };
+diff --git a/zig/src/families/glm/cuda_native.zig b/zig/src/families/glm/cuda_native.zig
+index e4f2f2fa1..0a7635188 100644
+--- a/zig/src/families/glm/cuda_native.zig
++++ b/zig/src/families/glm/cuda_native.zig
+@@ -563,6 +563,9 @@ fn policyBoot(e: *const engine.Engine) policy.Boot {
+     b.offered |= policy.bit(.router_fused); // 14 (neon #13): tf_glm_router_fused
+     b.offered |= policy.bit(.exl3_uo); // 28 (neon #11): falls back to the unchanged forms where the kernels are absent
+     if (b.offered & policy.bit(.l2pf_v2) != 0) b.offered |= policy.bit(.l2pf_v3); // 29 (neon #5): with bit 16's table
++    if (e.l2pf) |*p| if (p.hasV4()) {
++        b.offered |= policy.bit(.l2pf_v4); // 21: its two tables loaded
++    };
+     b.offered |= policy.bit(.dec_split); // 31 (neon #3): tf_glm_dec_split_qk / _pv
+     b.offered |= policy.bit(.counts_local); // 15 (neon #12): tf_glm_dsa_counts
+     b.offered |= policy.bit(.scores_w8); // 11 (neon #1): tf_glm_dsa_scores_w8 (with bit 24)
+diff --git a/zig/src/families/glm/policy.zig b/zig/src/families/glm/policy.zig
+index af14c3c19..ef255146a 100644
+--- a/zig/src/families/glm/policy.zig
++++ b/zig/src/families/glm/policy.zig
+@@ -37,7 +37,7 @@ pub const Bit = enum(u5) {
+     mm8_p2 = 18, // U3a: decode glm_mm8 16/32-row forms with bpairs8_fast and precomputed stage pointers
+     down_nodead = 19, // U3b: tf_exl3_down_combine skips the fp32 slot rows nobody reads
+     lane8_mul1 = 20, // U3c: lane_states8 on the mul1 codebook
+-    kw_overlap = 21, // U3d: the indexer key write on the side stream behind the [q_a | kv_a] gather
++    l2pf_v4 = 21, // TF_GLM_L2PF's sites by the path a window takes, in read order, at their own rate, each read until the next forks (was U3d kw_overlap, never built)
+     scatter_inplace = 22, // U7a: a prompt exchange's reduce-scatter sums added in place into the residual rows and gathered there (R % world == 0)
+     absorb_one = 23, // U8b: glm_moe_dsa's prompt absorb_q in one head-batched launch (tf_glm_latent_mma_kn_hs)
+     prompt_hoist = 24, // U6.1: a prompt chunk's indexer queries roped once a row (tf_glm_dsa_qrope + tf_glm_dsa_scores_roped)
