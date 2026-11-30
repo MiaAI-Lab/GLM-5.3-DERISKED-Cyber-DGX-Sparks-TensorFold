@@ -161,6 +161,10 @@ License 2.0), carried upstream in TensorFold as `zig/src/cuda/roce.zig`.
 - **`ROCE_RING=1`**, the ring's default, is from the same pull request: the launcher gives every rank its RoCE devices
   toward both neighbours and turns on the engine's RoCE ring all-gather for the decode all-gathers
   (`scripts/tests/ring-roce.sh` checks the launch). The all-gather itself is patch 0108, by Mia's AI Lab.
+- **Patches 0243 and 0244** are by [@javierbits](https://github.com/javierbits): the decode L2 prefetch sites reading
+  the window's next weights until the next site forks (policy bit 21, both fabrics), and a ring of four taking the
+  split `[q_a | kv_a]` slices over the RoCE ring all-gather. Both build on the lab's TF_GLM_L2PF sites (0117 and the
+  unified and neon stacks) and split projection (0149).
 
 ## Ideas and formats
 

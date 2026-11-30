@@ -34,7 +34,7 @@ What you get with `./start.sh`:
 - **A 262,144-token window**, one stream, 8-bit KV (int8 codes), with 4 GiB of memory kept free on every Spark. Six Sparks
   (`TP6_RANKS=6 ./start-tp6.sh`) serve four streams from one 847,872-token shared KV pool.
 - **Inco AI's DFlash2 drafter** for speculative decoding. Drafts only propose: replies are the same with drafts on or off.
-- **The engine:** TensorFold at a pinned commit plus this repository's 231 patches (`patches/engine/`, numbered 0001–0242),
+- **The engine:** TensorFold at a pinned commit plus this repository's 233 patches (`patches/engine/`, numbered 0001–0244),
   built into one Docker image that every rank runs.
 
 ## Performance
@@ -84,16 +84,19 @@ are reached through a neighbour. Beyond the switch start, a ring needs:
 - `ROCE_RING=1` (default): the engine's RoCE ring all-gather (patch 0108) carries the decode all-gathers, each rank
   writing to both neighbours, who relay to the rank across. NCCL carries the prompt exchanges. `ROCE_RING=0` leaves
   every collective on NCCL.
+- With it, a decode window takes the split `[q_a | kv_a]` projection as on a switch (patch 0244): each rank computes
+  its slice and the ring's all-gather carries the slices. A request's policy bit 5 asks for the replicated projection.
 
 The TP4 numbers above were measured on a switch. On the ring, measured with `scripts/tests/bench.py` at a
-196,608-token window, GPU clocks ~2,190 MHz (2026-11-29, Derisked):
+196,608-token window (Derisked, 2026-11-29 and 2026-11-30):
 
 | | prefill 9.4K / 37K tok/s | decode prose / code tok/s |
 | --- | --- | --- |
 | `ROCE_RING=0` (NCCL carries everything) | 1,292 / 1,329 | 23.6 / 36.6 |
-| **`ROCE_RING=1`** (default) | 1,281 / 1,328 | **25.1 / 39.2** |
+| `ROCE_RING=1` | 1,281 / 1,328 | 25.1 / 39.2 |
+| **`ROCE_RING=1`, patches 0243 and 0244** (default) | 1,267 / 1,310 | **27.1 / 42.0** |
 
-Replies are identical with it on and off (12 of 12).
+Replies are identical on all three (12 of 12). The prefill differences are inside the spread between boots.
 
 ### TP6 (six Sparks)
 
@@ -259,7 +262,7 @@ take ten minutes. The start sizes everything from each Spark's `MemAvailable`:
 
 ## The engine patches
 
-`patches/engine/` applies 231 patches (numbered 0001–0242) to TensorFold commit `f350cd3e`; their hash is part of the image tag. The ones that
+`patches/engine/` applies 233 patches (numbered 0001–0244) to TensorFold commit `f350cd3e`; their hash is part of the image tag. The ones that
 matter most for this checkpoint:
 
 - **GLM-5.3 support** (0122–0124, 0132): the `glm_moe_dsa` model (DSA sparse attention, MLA, the indexer), NVIDIA's
@@ -269,6 +272,11 @@ matter most for this checkpoint:
   the mul1 codebook's fast prompt kernels.
 - **Decode** (0140, 0146–0153, 0192, 0216): RoCE gathers instead of NCCL for decode, L2 prefetches, the decode indexer's RoPE
   hoist and multi-CTA top-2048 (+13% decode at 190K tokens), and the mul1 decode kernels.
+- **Decode prefetch schedule** (0243, policy bit 21, on by default at TP4): each L2 prefetch site reads the weights the
+  window reads next, in read order, until the next site starts, instead of stopping when its all-gather ends. It reads
+  weights and writes nothing, so replies are identical. **A ring's split projection** (0244): four Sparks cabled as a
+  ring take the split `[q_a | kv_a]` slices a switch already takes. Together +7% decode on the ring; the prefetch
+  schedule alone is +1.3% on that path (a switch's path; not run on a switch).
 - **8-bit KV** (0162–0164), **KV split** (0187–0189), **slot resume** (0195), **concurrency** (0210–0211).
 - **Drafters:** DSpark (0165–0173, 0181–0182) and DFlash2 for full GLM-5.3 (0184–0185), including drafts of the tokens a
   request's tool list forces inside a tool call.
@@ -348,6 +356,7 @@ recipes; every patch not listed under other authors below):
 | 0186–0195 | Release fixes, KV split, the decode indexer speedup, per-request policy, owner rows, slot resume |
 | 0205–0216 | EXLR8 support, prefill switches, concurrency (shared KV pool, shared verify windows), the mul1 codebook kernels |
 | 0217–0234, 0238–0242 | The unified and neon optimization stacks and the six-Spark waves (balanced expert sharding, split DFlash2) |
+| 0243–0244 | The decode prefetch schedule (policy bit 21) and a ring's split `[q_a \| kv_a]` slices (see below) |
 
 **Patches by other authors** (carried with their names in each patch's `From:` line):
 
@@ -362,6 +371,7 @@ recipes; every patch not listed under other authors below):
 | 0120-0121 | Peter Jurik ([@wagzee](https://github.com/wagzee)) | `TF_EXTRA_EOS` (extra end-of-reply tokens) and `TF_THINK_OFF_SPLIT` |
 | 0235 | [@devopsfortunato](https://github.com/devopsfortunato), backported by [@laidick](https://github.com/laidick) | [#2276](https://github.com/ashhart/TensorFold/pull/2276), [Flash recipe #20](https://github.com/MiaAI-Lab/GLM-5.3-Flash-DGX-Sparks-1104/pull/20) |
 | 0237 | Ash Hart ([@ashhart](https://github.com/ashhart)), backported by [@wangtianwen07](https://github.com/wangtianwen07) | [#2442](https://github.com/ashhart/TensorFold/pull/2442), [Flash recipe #41](https://github.com/MiaAI-Lab/GLM-5.3-Flash-DGX-Sparks-1104/pull/41) |
+| 0243-0244 | [@javierbits](https://github.com/javierbits) | The L2 prefetch sites reading to the next site (policy bit 21); a ring of four taking the split `[q_a \| kv_a]` slices |
 
 **Switchless ring.** [@javierbits](https://github.com/javierbits) ([#6](https://github.com/MiaAI-Lab/GLM-5.3-DERISKED-Cyber-DGX-Sparks-TensorFold/pull/6)):
 the launcher for four Sparks cabled as a ring with no switch (`./start-switchless.sh`) and its default of carrying the
