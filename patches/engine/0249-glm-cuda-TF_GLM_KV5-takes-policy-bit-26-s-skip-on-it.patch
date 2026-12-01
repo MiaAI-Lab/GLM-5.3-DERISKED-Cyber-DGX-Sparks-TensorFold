@@ -1,0 +1,98 @@
+From 2bd302251f91a58ff3137b7fb178c9ddd0187a26 Mon Sep 17 00:00:00 2001
+From: Javier <jvr0x@proton.me>
+Date: Tue, 1 Dec 2026 02:35:04 +0000
+Subject: [PATCH] glm cuda: TF_GLM_KV5 takes policy bit 26's skip on its dense
+ decode chunks (tf_glm_chunks_16_w576_q5_skip)
+
+---
+ zig/kernels/cuda/glm_glue_attn.cuh     |  9 +++++++++
+ zig/src/families/glm/cuda_glue.zig     |  2 ++
+ zig/src/families/glm/cuda_kv8_test.zig | 10 ++++++++++
+ zig/src/families/glm/cuda_latent.zig   |  3 +--
+ 4 files changed, 22 insertions(+), 2 deletions(-)
+
+diff --git a/zig/kernels/cuda/glm_glue_attn.cuh b/zig/kernels/cuda/glm_glue_attn.cuh
+index 8f2095922..3432004e7 100644
+--- a/zig/kernels/cuda/glm_glue_attn.cuh
++++ b/zig/kernels/cuda/glm_glue_attn.cuh
+@@ -837,6 +837,15 @@ extern "C" __global__ void __launch_bounds__(256)
+       qa, reinterpret_cast<const __nv_bfloat16*>(lc), pos, tok, cnt, po, pm, pl, rows, heads, w, scale, sparse, nullptr,
+       0, scales);
+ }
++extern "C" __global__ void __launch_bounds__(256)
++    tf_glm_chunks_16_w576_q5_skip(const __nv_bfloat16* qa, const unsigned char* lc, const float* scales, const int* pos,
++                                  const int* tok, const int* cnt, float* po, float* pm, float* pl, int64_t rows,
++                                  int64_t heads, int64_t w, float scale, int sparse) {
++  glm_triton::pdl_enter();
++  glm_attn::chunks_wide<16, true, false, glm_attn::DSA_LW, glm_attn::CH, false, true, true>(
++      qa, reinterpret_cast<const __nv_bfloat16*>(lc), pos, tok, cnt, po, pm, pl, rows, heads, w, scale, sparse, nullptr,
++      0, scales);
++}
+ extern "C" __global__ void __launch_bounds__(256)
+     tf_glm_chunks_16_w576_s4_q5(const __nv_bfloat16* qa, const unsigned char* lc, const float* scales,
+                                 const int* pos, const int* tok, const int* cnt, float* po, float* pm, float* pl,
+diff --git a/zig/src/families/glm/cuda_glue.zig b/zig/src/families/glm/cuda_glue.zig
+index 8bb791e4b..0c6008332 100644
+--- a/zig/src/families/glm/cuda_glue.zig
++++ b/zig/src/families/glm/cuda_glue.zig
+@@ -129,6 +129,7 @@ pub const Kernels = struct {
+     chunks_16_fused_w576_i8: cuda.Function,
+     lat_write_q5_w576: cuda.Function, // TF_GLM_KV5: the dsa's 420-byte rows (5-bit Hadamard latent, BF16 scales a 32, int8 rope)
+     chunks_16_w576_q5: cuda.Function, // and the chunk kernels over them (dense / sparse, the 128-key split, fused)
++    chunks_16_w576_q5_skip: cuda.Function, // policy bit 26 over the 5-bit rows
+     chunks_16_w576_s4_q5: cuda.Function,
+     chunks_16_fused_w576_q5: cuda.Function,
+     dsa_counts: cuda.Function, // policy bit 15 (neon #12): a split selection's counts from the position (glm_glue_index.cuh)
+@@ -191,6 +192,7 @@ pub const Kernels = struct {
+         try k.chunks_16_w576_s4_i8.allowDynamicShared(chunksSmemW(16, dsa_row));
+         try k.chunks_16_fused_w576_i8.allowDynamicShared(chunksSmemW(16, dsa_row));
+         try k.chunks_16_w576_q5.allowDynamicShared(chunksSmemW(16, dsa_row));
++        try k.chunks_16_w576_q5_skip.allowDynamicShared(chunksSmemW(16, dsa_row));
+         try k.chunks_16_w576_s4_q5.allowDynamicShared(chunksSmemW(16, dsa_row));
+         try k.chunks_16_fused_w576_q5.allowDynamicShared(chunksSmemW(16, dsa_row));
+         try k.latent_mma_kn.allowDynamicShared(latent_mma_smem[0]);
+diff --git a/zig/src/families/glm/cuda_kv8_test.zig b/zig/src/families/glm/cuda_kv8_test.zig
+index 361230a58..0c8975267 100644
+--- a/zig/src/families/glm/cuda_kv8_test.zig
++++ b/zig/src/families/glm/cuda_kv8_test.zig
+@@ -538,6 +538,7 @@ test "GLM FP8 KV: q5 rows take the q5 writer and readers, no rotation pass, and
+     recording(&d, &ks);
+     Rec.arity[kid(ks.lat_write_q5_w576)] = 5;
+     Rec.arity[kid(ks.chunks_16_w576_q5)] = 3;
++    Rec.arity[kid(ks.chunks_16_w576_q5_skip)] = 3;
+     const set: glue.Set = .{ .glue = &ks };
+     const stream: cuda.Stream = .{ .d = &d, .handle = null };
+     const w = glue.dsa_row;
+@@ -553,6 +554,15 @@ test "GLM FP8 KV: q5 rows take the q5 writer and readers, no rotation pass, and
+     try t.expectEqualSlices(usize, &.{ kid(ks.chunks_16_w576_q5), kid(ks.merge) }, Rec.ids[0..2]);
+     try t.expectEqualSlices(u64, &.{ 100, 200, 400 }, Rec.args[0][0..3]);
+     try t.expectEqual(glue.chunksSmemW(16, glue.dsa_row), Rec.shared[0]);
++    const skip: glue.Set = .{ .glue = &ks, .policy = @import("policy.zig").bit(.attn_skip) };
++    Rec.n = 0;
++    try latent.attentionFormat(skip, stream, 100, 200, 400, .{}, 300, p, 500, 600, 3, 16, w, 1, 0.125, 16);
++    try t.expectEqualSlices(usize, &.{ kid(ks.chunks_16_w576_q5_skip), kid(ks.merge) }, Rec.ids[0..2]);
++    try t.expectEqualSlices(u64, &.{ 100, 200, 400 }, Rec.args[0][0..3]);
++    try t.expectEqual(glue.chunksSmemW(16, glue.dsa_row), Rec.shared[0]);
++    Rec.n = 0;
++    try latent.sparseAttentionFormat(skip, stream, 100, 200, 400, .{}, 500, 600, 2048, .{ .po = 1, .pm = 2, .pl = 3, .rows = 4 }, 700, 3, 16, w, 0.125);
++    try t.expectEqual(kid(ks.chunks_16_fused_w576_q5), Rec.ids[0]);
+     Rec.n = 0;
+     try t.expect(try latent.sparseDsaSplit(set, stream, 100, 200, 400, .{}, 500, 600, 2048, p, 700, 3, 16, w, 0.125));
+     try t.expectEqual(kid(ks.chunks_16_w576_s4_q5), Rec.ids[0]);
+diff --git a/zig/src/families/glm/cuda_latent.zig b/zig/src/families/glm/cuda_latent.zig
+index 8673aec86..78016f6f8 100644
+--- a/zig/src/families/glm/cuda_latent.zig
++++ b/zig/src/families/glm/cuda_latent.zig
+@@ -297,8 +297,7 @@ fn chunks(set: glue.Set, stream: cuda.Stream, qa: u64, cache: u64, scales: u64,
+     // a paged sparse list's units are the kernel's: positions for E4M3 (Table.logical), the BF16 rows otherwise
+     if (sparse and t.pt != 0 and t.logical != paged8) return error.TokenUnits;
+     const f = switch (hb) {
+-        // TF_GLM_KV5: no skip variant (policy bit 26's tiles leave the values as they were: the plain kernel's bytes)
+-        heads_tile => if (lw == glue.dsa_row) (if (kv8) (if (kv5()) set.glue.chunks_16_w576_q5 else if (int8()) (if (!sparse and @import("policy.zig").on(set.policy, .attn_skip)) set.glue.chunks_16_w576_i8_skip else set.glue.chunks_16_w576_i8) else set.glue.chunks_16_w576_fp8) else set.glue.chunks_16_w576) else if (!kv8) set.glue.chunks_16 else if (paged8) set.glue.chunks_16_fp8_paged else set.glue.chunks_16_fp8,
++        heads_tile => if (lw == glue.dsa_row) (if (kv8) (if (kv5()) (if (!sparse and @import("policy.zig").on(set.policy, .attn_skip)) set.glue.chunks_16_w576_q5_skip else set.glue.chunks_16_w576_q5) else if (int8()) (if (!sparse and @import("policy.zig").on(set.policy, .attn_skip)) set.glue.chunks_16_w576_i8_skip else set.glue.chunks_16_w576_i8) else set.glue.chunks_16_w576_fp8) else set.glue.chunks_16_w576) else if (!kv8) set.glue.chunks_16 else if (paged8) set.glue.chunks_16_fp8_paged else set.glue.chunks_16_fp8,
+         heads_tile_wide => if (!kv8) set.glue.chunks_32 else if (paged8) set.glue.chunks_32_fp8_paged else set.glue.chunks_32_fp8,
+         else => return error.HeadBlock,
+     };
+-- 
+2.43.0
+
