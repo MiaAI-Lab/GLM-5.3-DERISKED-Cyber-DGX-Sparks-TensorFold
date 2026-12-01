@@ -1,4 +1,41 @@
 # Changelog
+- **2026-12-01** -- **5-bit KV rows, opt-in: `KV8_CODES=q5` (patches 0245-0249).** The default stays `KV8_CODES=int8`.
+  - **The row.** glm_moe_dsa's latent row (512 latent values, 64 rope values) as 420 bytes a layer a token against the
+    int8 row's 584: the 512 go through the 512-point Hadamard over sqrt(512) and are stored as 5-bit codes (-15..15)
+    with one BF16 scale (amax / 15) per 32 values; the 64 rope values keep the int8 row's codes and power-of-two scale.
+    38,136 bytes a token a rank against 50,928 (78 layers' rows and 21 index keys), about 1.3x the tokens in the same
+    memory. The absorb weights carry the rotation from the load, so neither the queries nor the context is rotated at
+    run time.
+  - **Patches.** 0245 `TF_GLM_KV_EMUL`, a quality study: int8 rows after a low-bit Hadamard round trip, to choose the
+    bits. 0246 the real rows (`TF_GLM_KV5=1`), their writer and readers. 0247 BF16 scales and the prompt attention's
+    5-bit loader on bf16 pairs, three CTAs an SM under policy bit 13. 0248 the rotation folded into `absorb.wk` and
+    `absorb.wv` at load (the two rotation passes it removes cost 6.3% of a 37K prefill). 0249 policy bit 26's dense
+    decode skip on the 5-bit rows (8 of 8 greedy replies the same with the bit on and off). Every change sits behind
+    `TF_GLM_KV5`; 0246's KV5-off boot scored KL 0 on all 72 windows against the build without it.
+  - **Quality** (72 windows x 2,048 tokens, KL against the int8 baseline's logits): raw 0.01599 code / 0.02452 docs.
+    Any small change to the KV rows lands near 0.014 / 0.022 on this panel: an 8-bit Hadamard row (about 45 dB) scores
+    0.01406 / 0.02162, and BF16 KV, which does not use these kernels, 0.0145 on the code windows it finished. So the
+    reference is that 8-bit control and the gate is the excess over it: **+0.0019 code / +0.0029 docs** (gate +0.003 /
+    +0.008). One 16,384-token window: 0.01936 (no control measured there). Needles: 3 of 3 at 120,000 tokens in a
+    131,072 window, 3 of 3 at 240,000 in a 262,144 window.
+  - **Speed** (131,072 window; prefill against the mean of two int8 boots, decode against an int8 boot in the same
+    window): prefill 1,285 / 1,337 tok/s at 9.4K / 37K against 1,289 / 1,310, and 1,310 against 1,284 on a
+    114,184-token prompt. Decode without drafts (`"draft": false`) 21.36 / 21.33 tok/s prose / code against 21.49 /
+    21.44 (-0.6% / -0.5%). With DFlash2 drafts 29.64 / 41.54 against 27.52 / 42.33; the 5-bit row changes the greedy
+    text and with it the tokens a round (prose 2.04 against 1.83, code 3.63 against 3.51), so the drafted figures mix
+    kernel time with acceptance. 256 tokens after the 114,184-token prompt: 30.4 tok/s against 29.6.
+  - **262,144 window with q5** (four Sparks, switchless ring): MemAvailable after boot 9.9 / 9.3 / 6.5 / 7.7 GiB
+    (ranks 0 to 3). Lowest through boot, needles and the long prompts: 9.6 / 9.1 / 1.9 / 7.6 GiB; rank 2's lows are
+    dips of a few seconds at each minute mark from another workload on that box, between which it held 5.2 to 6.0 GiB
+    (median 5.7). Slot resume with q5 rows: the 114,184-token prompt sent again resumed 110,592 rows (3.0 s to the
+    first token against 88.7 s) and gave the same reply token for token; with a different suffix it resumed 110,592
+    rows.
+  - **gr8's 4-bit row** (4 bits, a scale per 32; kindlingai/gr8's Hadamard plus low-bit KV), measured through 0245's
+    emulation: raw 0.02105 / 0.03210, excess +0.0070 / +0.0105, over the gate on both (2.3x and 1.3x), so it was not
+    built. 6 bits passes (+0.0010 / +0.0008) and saves less; 5 bits is the smallest row that passes.
+  - **Not measured:** a switch fabric, six ranks, a soak, the MTP drafter (DFlash2 only), disk-kept states
+    (`LEARN_GIB`) with q5 rows, KL at 196,608 or 262,144 (the panel ran at 131,072), decode without drafts past 2,048
+    positions, `SHARED_KV` or `PARALLEL` above 1, and the KV5-off boot again after 0247-0249.
 - **2026-11-30** -- **Decode: the L2 prefetch sites read to the next site (patch 0243, policy bit 21); a ring of four
   takes the split `[q_a | kv_a]` slices (patch 0244).** `./start.sh`'s request policy mask goes from `0x7fcffd1c` to
   `0x7feffd1c` (bit 21 added); `./start-tp6.sh` keeps its mask (not measured at six ranks).

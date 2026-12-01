@@ -236,6 +236,7 @@ Every setting and its default is in `scripts/config.sh`; your overrides go in `s
 | `NEON_STACK` | `1` | the unified and neon optimization switches (see "The engine patches"), set by `./start.sh` for K4 and Derisked and by `./start-tp6.sh` for every format; `0` turns them all off |
 | `DRAFTER` | `dflash2` | Inco AI's DFlash2; `dspark` Red Hat AI's DSpark speculator; `mtp` the checkpoint's MTP head, where it has one; `none` |
 | `KV` / `KV8_CODES` | `fp8` / `int8` | 8-bit KV with int8 codes and two power-of-two scales a row (row error 0.96%); `KV=bf16` opts out |
+| `KV8_CODES=q5` | off | opt-in 5-bit KV rows (patches 0245-0249): the latent's 512 values after a Hadamard rotation as 5-bit codes with a BF16 scale per 32, the rope's 64 as int8; 420 bytes a layer a token against 584 (38,136 a token a rank against 50,928, about 1.3x the tokens in the same memory). Needs `KV=fp8`, `KV_PAGES=off`, `KV_SPLIT=0`, `KV_SHARD=0` |
 | `KV_SPLIT` | `0` | `1`: each token's KV rows on one rank, 2.5x the window, about 10% slower |
 | `SLOT_RESUME` | `1` | a new prompt on the same slot resumes where the previous prompt still matches (agent loops) |
 | `SHARED_KV` / `PARALLEL` | six Sparks `1` / `4`; four Sparks `0` / `1` | streams at once on one shared KV pool (see "Concurrency") |
