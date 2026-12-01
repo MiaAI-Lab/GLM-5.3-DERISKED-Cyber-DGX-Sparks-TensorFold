@@ -151,10 +151,11 @@ License 2.0), carried upstream in TensorFold as `zig/src/cuda/roce.zig`.
   [1407ad28](https://github.com/ashhart/TensorFold/commit/1407ad28bec9742e5e4d69e016b1c7ca7bf9af30) with the TensorFold
   contributors, after the proposal in issue [#1197](https://github.com/ashhart/TensorFold/issues/1197) by RS91Dev
   ([@RS91Dev](https://github.com/RS91Dev)).
-- **Patches 0245-0249** (`KV8_CODES=q5`, 5-bit KV rows) are written for this recipe. Storing the KV latent after a
-  Hadamard rotation at a low bit width was authored by kindlingai's gr8 ([kindlingai/gr8](https://github.com/kindlingai/gr8),
-  MIT; authors Matt Mastracci ([@kindlingai](https://github.com/kindlingai)), adapt-ai-systems and the gr8 contributors);
-  no gr8 code is used.
+- **Patches 0245-0251** are by [@javierbits](https://github.com/javierbits): the 5-bit KV rows (`KV8_CODES=q5`,
+  0245-0249), `TF_GLM_DUMP_FROM` (0250) and the int8 dense decode skip's wait on entry (0251). Storing the KV latent
+  after a Hadamard rotation at a low bit width was authored by kindlingai's gr8
+  ([kindlingai/gr8](https://github.com/kindlingai/gr8), MIT; authors Matt Mastracci
+  ([@kindlingai](https://github.com/kindlingai)), adapt-ai-systems and the gr8 contributors); no gr8 code is used.
 
 ## The switchless ring (four Sparks, no switch)
 

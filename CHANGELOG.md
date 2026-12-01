@@ -1,5 +1,5 @@
 # Changelog
-- **2026-12-01** -- **5-bit KV rows, opt-in: `KV8_CODES=q5` (patches 0245-0249).** The default stays `KV8_CODES=int8`.
+- **2026-12-01** -- **5-bit KV rows, opt-in: `KV8_CODES=q5` (patches 0245-0251).** The default stays `KV8_CODES=int8`.
   - **The row.** glm_moe_dsa's latent row (512 latent values, 64 rope values) as 420 bytes a layer a token against the
     int8 row's 584: the 512 go through the 512-point Hadamard over sqrt(512) and are stored as 5-bit codes (-15..15)
     with one BF16 scale (amax / 15) per 32 values; the 64 rope values keep the int8 row's codes and power-of-two scale.

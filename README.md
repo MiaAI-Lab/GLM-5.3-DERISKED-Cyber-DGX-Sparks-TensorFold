@@ -373,6 +373,7 @@ recipes; every patch not listed under other authors below):
 | 0235 | [@devopsfortunato](https://github.com/devopsfortunato), backported by [@laidick](https://github.com/laidick) | [#2276](https://github.com/ashhart/TensorFold/pull/2276), [Flash recipe #20](https://github.com/MiaAI-Lab/GLM-5.3-Flash-DGX-Sparks-1104/pull/20) |
 | 0237 | Ash Hart ([@ashhart](https://github.com/ashhart)), backported by [@wangtianwen07](https://github.com/wangtianwen07) | [#2442](https://github.com/ashhart/TensorFold/pull/2442), [Flash recipe #41](https://github.com/MiaAI-Lab/GLM-5.3-Flash-DGX-Sparks-1104/pull/41) |
 | 0243-0244 | [@javierbits](https://github.com/javierbits) | The L2 prefetch sites reading to the next site (policy bit 21); a ring of four taking the split `[q_a \| kv_a]` slices |
+| 0245-0251 | [@javierbits](https://github.com/javierbits) | Opt-in 5-bit KV rows (`KV8_CODES=q5`), after [gr8](https://github.com/kindlingai/gr8)'s Hadamard plus low-bit KV idea; `TF_GLM_DUMP_FROM` (0250); the int8 dense decode skip's wait on entry (0251) |
 
 **Switchless ring.** [@javierbits](https://github.com/javierbits) ([#6](https://github.com/MiaAI-Lab/GLM-5.3-DERISKED-Cyber-DGX-Sparks-TensorFold/pull/6)):
 the launcher for four Sparks cabled as a ring with no switch (`./start-switchless.sh`) and its default of carrying the
