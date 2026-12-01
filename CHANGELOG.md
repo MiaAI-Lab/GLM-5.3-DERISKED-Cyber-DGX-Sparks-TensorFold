@@ -55,9 +55,15 @@
     candidate / control at 131,072: 16 of 16 greedy replies identical, 72-window KL 0.00000 (top-1 1.0000), decode
     27.47 / 42.35 tok/s with drafts (controls 27.37-27.54 / 42.10-42.37) and 21.59 / 21.52 without (21.54-21.55 /
     21.51-21.55).
-  - **Not measured:** a switch fabric, six ranks, a 30-minute soak (it stopped at 12.6 minutes, above), the MTP drafter
-    (DFlash2 only), a docs control at long context, decode without drafts past 2,048 positions, `SHARED_KV` or
-    `PARALLEL` above 1.
+  - **Soak at 196,608 with q5**, 30 minutes (long prompts of 127K-180K tokens with slot resume, short prompts
+    between): 46 requests, none failed, no repeated output, no drift (short prose 30.0-30.2 tok/s, code 41.4-41.7 in
+    the first and last five minutes). Lowest MemAvailable on rank 2 3,070 MiB at a minute mark, 1.5 GiB above the
+    soak's floor; the other ranks stayed above 9.9 GiB.
+  - **KL at long context with the control in both domains** (the same 6 windows after 150,000-token prefixes, 163,840
+    window): q5 0.01568 code / 0.02348 docs against the 8:64 control's 0.01547 / 0.02074, so **+0.0002 code / +0.0027
+    docs** (gate +0.003 / +0.008).
+  - **Not measured:** a switch fabric, six ranks, a 30-minute soak at 262,144 (rank 2's minute dips stop it there),
+    the MTP drafter (DFlash2 only), decode without drafts past 2,048 positions, `SHARED_KV` or `PARALLEL` above 1.
 - **2026-11-30** -- **Decode: the L2 prefetch sites read to the next site (patch 0243, policy bit 21); a ring of four
   takes the split `[q_a | kv_a]` slices (patch 0244).** `./start.sh`'s request policy mask goes from `0x7fcffd1c` to
   `0x7feffd1c` (bit 21 added); `./start-tp6.sh` keeps its mask (not measured at six ranks).
