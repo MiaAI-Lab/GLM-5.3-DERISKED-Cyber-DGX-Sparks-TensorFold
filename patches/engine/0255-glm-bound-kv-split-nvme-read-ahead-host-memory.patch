@@ -1,0 +1,198 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: port <port@local>
+Date: Sat, 28 Nov 2026 11:30:47 -0500
+Subject: [PATCH 0255] glm: bound KV_SPLIT NVMe read-ahead host memory
+
+Prevent large multi-rank NVMe conversation recalls from allocating
+multi-GiB monolithic read-ahead buffers on rank 0:
+
+- Add optional per-store Rows.prefetch_bytes cap applied in
+  rows_prefetch.ensure() on top of Limits.fromEnv(), and treat a
+  zero-byte cap as disabled in Prefetch.on().
+- Add cuda_disk_image.prefetchCapBytes() and wire it in
+  cuda_glm_disk.attach(): defaults under KV_SPLIT (lat_split > 1) to
+  min(staging_bytes / 2, 1024 MiB), overridable via
+  TF_GLM_DISK_PREFETCH_MIB (0 disables read-ahead).
+- States exceeding the cap cleanly skip monolithic read-ahead and
+  restore identically via synchronous block-by-block streaming
+  (~12.4 MiB reusable buffer per 256-token block).
+- Add host unit tests in rows_prefetch_test.zig and
+  cuda_disk_image_test.zig.
+---
+ zig/src/core/rows_prefetch.zig                | 10 ++--
+ zig/src/core/rows_prefetch_test.zig           | 52 +++++++++++++++++++
+ zig/src/core/rows_store.zig                   |  1 +
+ zig/src/families/glm/cuda_disk_image.zig      | 16 ++++++
+ zig/src/families/glm/cuda_disk_image_test.zig | 11 ++++
+ zig/src/native/cuda_glm_disk.zig              |  7 ++-
+ 6 files changed, 93 insertions(+), 4 deletions(-)
+
+diff --git a/zig/src/core/rows_prefetch.zig b/zig/src/core/rows_prefetch.zig
+index 412b5c7..680c4f3 100644
+--- a/zig/src/core/rows_prefetch.zig
++++ b/zig/src/core/rows_prefetch.zig
+@@ -154,9 +154,9 @@ pub const Prefetch = struct {
+     reader: *const fn (f: *Prefetch, rd: *Read) anyerror!void = readFiles, // a test's slow or failing reader
+     counts: Counts = .{},
+ 
+-    /// Whether reads may start (reads above 0).
++    /// Whether reads may start (reads and byte budget above 0).
+     pub fn on(f: *const Prefetch) bool {
+-        return f.limits.reads > 0;
++        return f.limits.reads > 0 and f.limits.bytes > 0;
+     }
+ 
+     fn lock(f: *Prefetch) void {
+@@ -369,7 +369,11 @@ pub const Prefetch = struct {
+ 
+ /// A store's prefetcher, made at first use with the environment's limits; `notify` is set if none is.
+ pub fn ensure(r: *Rows, io: std.Io, notify: Notify) ?*Prefetch {
+-    if (r.fetch == null) r.fetch = make(r, io, .fromEnv()) catch return null;
++    if (r.fetch == null) {
++        var limits = Limits.fromEnv();
++        if (r.prefetch_bytes) |cap| limits.bytes = @min(limits.bytes, cap);
++        r.fetch = make(r, io, limits) catch return null;
++    }
+     const f = r.fetch.?;
+     f.lock();
+     defer f.unlock();
+diff --git a/zig/src/core/rows_prefetch_test.zig b/zig/src/core/rows_prefetch_test.zig
+index 8b3f42a..a4bd409 100644
+--- a/zig/src/core/rows_prefetch_test.zig
++++ b/zig/src/core/rows_prefetch_test.zig
+@@ -420,3 +420,55 @@ test "prefetch: TENSORFOLD_RESTORE_PREFETCH* are whole numbers; anything else ke
+     try t.expectEqual(@as(u64, 3 << 30), l.bytes);
+     try t.expectEqual(@as(i128, 250) * std.time.ns_per_ms, l.wait_ns);
+ }
++
++fn noopNotify(_: *anyopaque) void {}
++
++test "prefetch: store prefetch_bytes caps ensure() and oversized states fall back to streaming read" {
++    var arena: std.heap.ArenaAllocator = .init(gpa);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var buf: [128]u8 = undefined;
++    const dir = root(&buf, "store-cap");
++    defer rmTree(dir);
++    const again = try written(a, dir, 1);
++    var x: Server = .{};
++    try x.open(dir);
++    defer x.close();
++    x.r.prefetch_bytes = 1;
++    var dummy: u8 = 0;
++    const f = prefetch.ensure(x.r, t.io, .{ .ctx = &dummy, .call = noopNotify }) orelse return error.NotReadAhead;
++    try t.expectEqual(@as(u64, 1), f.limits.bytes);
++    try t.expect(f.on());
++    try t.expect(x.start(f, again) == null);
++    try t.expect(f.thread == null);
++    const got = try request(a, &x.s, &x.f, again, 1404);
++    try t.expectEqual(@as(u32, 1400), got.from);
++    try t.expect(x.f.restored_ok);
++    try t.expectEqual(fresh(again), got.sum);
++    try t.expectEqual(@as(u64, 1), x.r.counts.reads);
++    try t.expectEqual(@as(u64, 0), counts(f).made);
++}
++
++test "prefetch: store prefetch_bytes = 0 disables read-ahead with no thread and still restores" {
++    var arena: std.heap.ArenaAllocator = .init(gpa);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var buf: [128]u8 = undefined;
++    const dir = root(&buf, "store-zero");
++    defer rmTree(dir);
++    const again = try written(a, dir, 1);
++    var x: Server = .{};
++    try x.open(dir);
++    defer x.close();
++    x.r.prefetch_bytes = 0;
++    var dummy: u8 = 0;
++    const f = prefetch.ensure(x.r, t.io, .{ .ctx = &dummy, .call = noopNotify }) orelse return error.NotReadAhead;
++    try t.expectEqual(@as(u64, 0), f.limits.bytes);
++    try t.expect(!f.on());
++    try t.expect(x.start(f, again) == null);
++    try t.expect(f.thread == null);
++    const got = try request(a, &x.s, &x.f, again, 1404);
++    try t.expectEqual(@as(u32, 1400), got.from);
++    try t.expect(x.f.restored_ok);
++    try t.expectEqual(fresh(again), got.sum);
++}
+diff --git a/zig/src/core/rows_store.zig b/zig/src/core/rows_store.zig
+index 791813b..7999333 100644
+--- a/zig/src/core/rows_store.zig
++++ b/zig/src/core/rows_store.zig
+@@ -108,6 +108,7 @@ pub const Rows = struct {
+     file_io: file.IO = .{},
+     worker: ?*write.io.Worker = null,
+     staging_bytes: u64 = 1 << 30,
++    prefetch_bytes: ?u64 = null, // optional per-store cap on read-ahead host memory (null: Limits.fromEnv() alone)
+     sync_writes: bool = false,
+     stopped: bool = false,
+     flush_clock: ?u64 = null, // a close protects states touched after this clock from older queued saves
+diff --git a/zig/src/families/glm/cuda_disk_image.zig b/zig/src/families/glm/cuda_disk_image.zig
+index 2cc9efc..75ad8d0 100644
+--- a/zig/src/families/glm/cuda_disk_image.zig
++++ b/zig/src/families/glm/cuda_disk_image.zig
+@@ -128,6 +128,22 @@ pub fn permit(default: u64, bytes: u64, at: u32, budget: u64) u64 {
+     return @max(default, @min(bytes + 16 * @as(u64, at) + (16 << 20), budget));
+ }
+ 
++/// Optional rank-0 host read-ahead cap for disk recalls: an explicit `TF_GLM_DISK_PREFETCH_MIB` (0 disables
++/// monolithic read-ahead so recalls stream piece-by-piece), or under KV_SPLIT at most half the write staging
++/// permit (capped at 1024 MiB) so large multi-rank recalls never allocate multi-GiB read buffers on rank 0.
++pub fn prefetchCapBytes(lat_split: u32, staging_bytes: u64, env_text: ?[]const u8) ?u64 {
++    if (env_text) |raw| {
++        const trimmed = std.mem.trim(u8, raw, " \t");
++        if (trimmed.len > 0) {
++            if (std.fmt.parseInt(u64, trimmed, 10)) |mib| {
++                return @min(mib, 1 << 34) << 20;
++            } else |_| {}
++        }
++    }
++    if (lat_split > 1) return @min(staging_bytes / 2, 1024 << 20);
++    return null;
++}
++
+ /// One cache's parts in the lease's order, for `n` rows: latent, scales, the two index rings, the pooled keys.
+ /// Cache `j` (a DSA layer; the head is never unindexed): glm_moe_dsa keeps index keys on its indexer layers only and
+ /// no pooled keys.
+diff --git a/zig/src/families/glm/cuda_disk_image_test.zig b/zig/src/families/glm/cuda_disk_image_test.zig
+index f72687b..35f2cd2 100644
+--- a/zig/src/families/glm/cuda_disk_image_test.zig
++++ b/zig/src/families/glm/cuda_disk_image_test.zig
+@@ -420,3 +420,14 @@ test "GLM disk image: KV_SPLIT=2 matches Plan.len, validates 256-token blocks, a
+         try std.testing.expectEqualSlices(u8, src_ranks[r][image.Words.bytes..], dst_ranks[r][image.Words.bytes..]);
+     }
+ }
++
++test "glm disk: prefetchCapBytes bounds KV_SPLIT read-ahead and respects explicit MiB overrides" {
++    try std.testing.expectEqual(@as(?u64, null), image.prefetchCapBytes(1, 2048 << 20, null));
++    try std.testing.expectEqual(@as(?u64, 1024 << 20), image.prefetchCapBytes(2, 2048 << 20, null));
++    try std.testing.expectEqual(@as(?u64, 1024 << 20), image.prefetchCapBytes(4, 3072 << 20, null));
++    try std.testing.expectEqual(@as(?u64, 512 << 20), image.prefetchCapBytes(2, 1024 << 20, null));
++    try std.testing.expectEqual(@as(?u64, 0), image.prefetchCapBytes(2, 2048 << 20, "0"));
++    try std.testing.expectEqual(@as(?u64, 512 << 20), image.prefetchCapBytes(2, 2048 << 20, " 512 "));
++    try std.testing.expectEqual(@as(?u64, 256 << 20), image.prefetchCapBytes(1, 2048 << 20, "256"));
++    try std.testing.expectEqual(@as(?u64, 1024 << 20), image.prefetchCapBytes(2, 2048 << 20, "notanumber"));
++}
+diff --git a/zig/src/native/cuda_glm_disk.zig b/zig/src/native/cuda_glm_disk.zig
+index 57a17cc..b9858ff 100644
+--- a/zig/src/native/cuda_glm_disk.zig
++++ b/zig/src/native/cuda_glm_disk.zig
+@@ -195,8 +195,13 @@ pub fn attach(a: Allocator, io: std.Io, ctx: *const cuda.Context, o: api.Open, r
+             r.staging_bytes = img.permit(r.staging_bytes, rows.image.imageBytes(ps), img.longest(sh), store.budget);
+         }
+     } else |err| std.log.warn("glm: the longest state is not priced ({s}): a save stages up to the default", .{@errorName(err)});
++    r.prefetch_bytes = img.prefetchCapBytes(sh.lat_split, r.staging_bytes, if (std.c.getenv("TF_GLM_DISK_PREFETCH_MIB")) |v| std.mem.span(v) else null);
+     store.disk = r;
+-    std.log.info("glm: conversation states on disk in {s} ({d} states, {d} MiB of {d} MiB; {d} ranks' parts; a save stages up to {d} MiB)", .{ r.dir, r.states.items.len, r.held() >> 20, r.cap >> 20, prefixes.len, r.staging_bytes >> 20 });
++    if (r.prefetch_bytes) |pb| {
++        std.log.info("glm: conversation states on disk in {s} ({d} states, {d} MiB of {d} MiB; {d} ranks' parts; a save stages up to {d} MiB; read-ahead up to {d} MiB)", .{ r.dir, r.states.items.len, r.held() >> 20, r.cap >> 20, prefixes.len, r.staging_bytes >> 20, pb >> 20 });
++    } else {
++        std.log.info("glm: conversation states on disk in {s} ({d} states, {d} MiB of {d} MiB; {d} ranks' parts; a save stages up to {d} MiB)", .{ r.dir, r.states.items.len, r.held() >> 20, r.cap >> 20, prefixes.len, r.staging_bytes >> 20 });
++    }
+ }
+ 
+ test {
+-- 
+2.43.0
+
