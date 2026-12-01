@@ -1,0 +1,322 @@
+From 6b04ccd7cd082cc7a775859c1f0af94f69740e89 Mon Sep 17 00:00:00 2001
+From: Javier <jvr0x@proton.me>
+Date: Mon, 30 Nov 2026 22:25:25 +0000
+Subject: [PATCH] glm cuda: TF_GLM_KV5 rows with BF16 scales, the msa's 5-bit
+ loader on bf16 pairs, three CTAs an SM under policy bit 13
+
+---
+ zig/kernels/cuda/glm_glue_attn.cuh      |  8 ++---
+ zig/kernels/cuda/glm_glue_latent.cuh    | 14 ++++----
+ zig/kernels/cuda/glm_glue_msa.cuh       | 44 ++++++++++++++++++-------
+ zig/src/families/glm/cuda_dsa_block.zig |  5 ++-
+ zig/src/families/glm/cuda_glue.zig      |  4 ++-
+ zig/src/families/glm/cuda_kv8_ref.zig   | 17 +++++-----
+ zig/src/families/glm/cuda_latent.zig    |  6 ++--
+ zig/src/families/glm/cuda_native.zig    |  2 +-
+ 8 files changed, 61 insertions(+), 39 deletions(-)
+
+diff --git a/zig/kernels/cuda/glm_glue_attn.cuh b/zig/kernels/cuda/glm_glue_attn.cuh
+index 2a17689d4..8f2095922 100644
+--- a/zig/kernels/cuda/glm_glue_attn.cuh
++++ b/zig/kernels/cuda/glm_glue_attn.cuh
+@@ -143,11 +143,11 @@ __device__ void chunks_wide(const __nv_bfloat16* qa, const __nv_bfloat16* lc, co
+       const bool ok = sparse ? ki < n : ki <= limit;
+       const int64_t src = ok ? (sparse ? (int64_t)tok[r * w + ki] : ki) : 0;
+       if constexpr (Q5) {
+-        // a latent unit's 40 bits and its FP16 scale (8 codes: a quarter of a scale's group), or a rope unit's 8 int8
++        // a latent unit's 40 bits and its BF16 scale (8 codes: a quarter of a scale's group), or a rope unit's 8 int8
+         // codes and the rope plane's FP32 scale; a masked key's zero bits are codes 0
+         const unsigned char* crow = codes8 + src * glm_q5::CODE_ROW;
+         const unsigned char* srow = reinterpret_cast<const unsigned char*>(scales8) + src * glm_q5::SCALE_ROW;
+-        if (u < LW / 8) {  // raw: the unit's two words; rsc: its FP16 scale's bits, both converted in store8
++        if (u < LW / 8) {  // raw: the unit's two words; rsc: its BF16 scale's bits, both converted in store8
+           raw[i] = ok ? glm_q5::unit_load(crow, u) : make_uint2(0u, 0u);
+           rsc[i] = __int_as_float(ok ? (int)glm_q5::scale_bits(srow, u * 8 / glm_q5::GROUP) : 0);
+         } else {
+@@ -409,11 +409,11 @@ __device__ void chunks_fused(const __nv_bfloat16* qa, const __nv_bfloat16* lc, c
+       const bool ok = sparse ? ki < n : ki <= limit;
+       const int64_t src = ok ? (sparse ? (int64_t)tok[r * w + ki] : ki) : 0;
+       if constexpr (Q5) {
+-        // a latent unit's 40 bits and its FP16 scale (8 codes: a quarter of a scale's group), or a rope unit's 8 int8
++        // a latent unit's 40 bits and its BF16 scale (8 codes: a quarter of a scale's group), or a rope unit's 8 int8
+         // codes and the rope plane's FP32 scale; a masked key's zero bits are codes 0
+         const unsigned char* crow = codes8 + src * glm_q5::CODE_ROW;
+         const unsigned char* srow = reinterpret_cast<const unsigned char*>(scales8) + src * glm_q5::SCALE_ROW;
+-        if (u < LW / 8) {  // raw: the unit's two words; rsc: its FP16 scale's bits, both converted in store8
++        if (u < LW / 8) {  // raw: the unit's two words; rsc: its BF16 scale's bits, both converted in store8
+           raw[i] = ok ? glm_q5::unit_load(crow, u) : make_uint2(0u, 0u);
+           rsc[i] = __int_as_float(ok ? (int)glm_q5::scale_bits(srow, u * 8 / glm_q5::GROUP) : 0);
+         } else {
+diff --git a/zig/kernels/cuda/glm_glue_latent.cuh b/zig/kernels/cuda/glm_glue_latent.cuh
+index 49795e240..2207b28ac 100644
+--- a/zig/kernels/cuda/glm_glue_latent.cuh
++++ b/zig/kernels/cuda/glm_glue_latent.cuh
+@@ -331,7 +331,7 @@ extern "C" __global__ void __launch_bounds__(576)
+ // CODE_ROW), every size here and in cuda_latent.q5:
+ //   codes  CODE_ROW (384) bytes a row: the 512 latent values' signed 5-bit codes as one little-endian bitstream (code k
+ //          at bits 5k .. 5k + 4, two's complement: zero bytes are code 0), 320 bytes, then the 64 rope int8 codes;
+-//   scales SCALE_ROW (36) bytes a row: 16 FP16 scales (one per GROUP rotated values), then the rope plane's FP32
++//   scales SCALE_ROW (36) bytes a row: 16 BF16 scales (one per GROUP rotated values), then the rope plane's FP32
+ //          power-of-two scale (the int8 writer's) at ROPE_SCALE.
+ // The latent codes are in the rotated domain y = H x (H the 512-point Sylvester Hadamard over sqrt(512)); a reader's
+ // value is (float)code times its scale in fp32 (exact: at most 15 significant bits), rounded to bf16 for its tile.
+@@ -355,18 +355,18 @@ __device__ __forceinline__ uint64_t unit_bits(uint2 raw, int u) {
+ __device__ __forceinline__ float value(uint64_t bits, int j, float s) {
+   return __fmul_rn((float)sx((uint32_t)(bits >> (5 * j))), s);
+ }
+-// a scales row's FP16 scale g (rotated values 32 g .. 32 g + 31) as loaded, as a float, and its rope plane's FP32 scale
++// a scales row's BF16 scale g (rotated values 32 g .. 32 g + 31) as loaded, as a float, and its rope plane's FP32 scale
+ __device__ __forceinline__ unsigned short scale_bits(const unsigned char* srow, int g) {
+   return __ldg(reinterpret_cast<const unsigned short*>(srow) + g);
+ }
+-__device__ __forceinline__ float scale_of(unsigned short bits) { return __half2float(__ushort_as_half(bits)); }
++__device__ __forceinline__ float scale_of(unsigned short bits) { return __int_as_float((int)bits << 16); }
+ __device__ __forceinline__ float rope_scale(const unsigned char* srow) {
+   return __ldg(reinterpret_cast<const float*>(srow + ROPE_SCALE));
+ }
+ }  // namespace glm_q5
+ 
+ // The writer, 576 threads a row: the latent's FWHT and codes are tf_glm_lat_write_i8_w576_emu's pass 0 op for op
+-// (bits 5, group 32: its butterflies, t = v / sqrt(512), the group's scale fp16(amax / 15), codes rint(t / scale) held
++// (bits 5, group 32: its butterflies, t = v / sqrt(512), the group's scale bf16(amax / 15) (0245 rounds it to fp16), codes rint(t / scale) held
+ // to +-15, 0 where the scale is 0), so H of the dequantized latent is the emulation's value before its int8 stage; the
+ // rope values and their scale are tf_glm_lat_write_i8_w576's.
+ extern "C" __global__ void __launch_bounds__(576)
+@@ -398,12 +398,12 @@ extern "C" __global__ void __launch_bounds__(576)
+   unsigned char* srow = scales + at * glm_q5::SCALE_ROW;
+   if (d < L) {
+     const float t = __fmul_rn(v[d], glm_q5::HS);
+-    const __half h = __float2half_rn(__fdiv_rn(__fmul_rn(amax, glm_q5::HS), (float)glm_q5::QMAX));
+-    const float sc = __half2float(h);
++    const __nv_bfloat16 h = __float2bfloat16_rn(__fdiv_rn(__fmul_rn(amax, glm_q5::HS), (float)glm_q5::QMAX));
++    const float sc = __bfloat162float(h);
+     const float qmax = (float)glm_q5::QMAX;
+     const int c = sc > 0.0f ? (int)fminf(fmaxf(rintf(__fdiv_rn(t, sc)), -qmax), qmax) : 0;
+     q[d] = (unsigned char)(c & 31);
+-    if ((d & 31) == 0) reinterpret_cast<unsigned short*>(srow)[d >> 5] = __half_as_ushort(h);
++    if ((d & 31) == 0) reinterpret_cast<unsigned short*>(srow)[d >> 5] = __bfloat16_as_ushort(h);
+   } else {
+     amax = fmaxf(red[16], red[17]);
+     const int bits = __float_as_int(__fdiv_rn(amax, 127.0f));
+diff --git a/zig/kernels/cuda/glm_glue_msa.cuh b/zig/kernels/cuda/glm_glue_msa.cuh
+index cdf3b5135..146f0b95e 100644
+--- a/zig/kernels/cuda/glm_glue_msa.cuh
++++ b/zig/kernels/cuda/glm_glue_msa.cuh
+@@ -228,13 +228,15 @@ struct Cache8IF {
+ };
+ 
+ // TF_GLM_KV5=1: the dsa's 5-bit rows (glm_glue_latent.cuh's glm_q5 planes). A lane's 64 latent columns 128 w + 64 h ..
+-// are 40 bitstream bytes at 80 w + 40 h (8-aligned: five 8-byte loads), its two FP16 scales one u32 at 8 w + 4 h of the
++// are 40 bitstream bytes at 80 w + 40 h (8-aligned: five 8-byte loads), its two BF16 scales one u32 at 8 w + 4 h of the
+ // scales row; its 8 rope codes and the rope scale as Cache8I's. put() writes glm_q5::value rounded to bf16, the chunk
+-// kernels' tile values, so the key region and all that follows are the bf16 kernel's on the dequantized rows.
++// kernels' tile values, so the key region and all that follows are the bf16 kernel's on the dequantized rows. The
++// value is a bf16 pair's product: 0x4300 | (code ^ 16) less 144 is the code exactly, and a code (4 bits) times a bf16
++// scale (8) is exact in fp32, so the pair's one rounding is value()'s.
+ struct Raw5 {
+     uint32_t c[10];  // the 64 codes' 320 bits: 8-code word k at bits 40 k
+     uint2 r;
+-    uint32_t s2;  // the FP16 scales of codes 0..31 (low half) and 32..63 (high), as loaded
++    uint32_t s2;  // the BF16 scales of codes 0..31 (low half) and 32..63 (high), as loaded
+     float sr;     // the rope plane's
+ };
+ // word k (8 codes) of a lane's bits: 40 bits from bit 40 k (k constant after unrolling)
+@@ -242,18 +244,25 @@ __device__ __forceinline__ uint64_t q5_word(const Raw5& x, int k) {
+     const int lo = (40 * k) >> 5, sh = (40 * k) & 31;
+     return ((((uint64_t)x.c[lo + 1]) << 32) | x.c[lo]) >> sh;
+ }
+-__device__ __forceinline__ uint4 q5_deq8(uint64_t b, float s) {
+-    return make_uint4(pack_bf16(glm_q5::value(b, 0, s), glm_q5::value(b, 1, s)),
+-                      pack_bf16(glm_q5::value(b, 2, s), glm_q5::value(b, 3, s)),
+-                      pack_bf16(glm_q5::value(b, 4, s), glm_q5::value(b, 5, s)),
+-                      pack_bf16(glm_q5::value(b, 6, s), glm_q5::value(b, 7, s)));
++__device__ __forceinline__ uint32_t q5_deq2(uint32_t t, __nv_bfloat162 s) {
++    const uint32_t a = ((t & 31u) | ((t << 11) & 0x001f0000u)) ^ 0x43104310u, c = 0x43104310u;
++    const __nv_bfloat162 r = __hmul2(
++        __hsub2(*reinterpret_cast<const __nv_bfloat162*>(&a), *reinterpret_cast<const __nv_bfloat162*>(&c)), s);
++    return *reinterpret_cast<const uint32_t*>(&r);
++}
++__device__ __forceinline__ uint4 q5_deq8(uint64_t b, __nv_bfloat162 s) {
++    return make_uint4(q5_deq2((uint32_t)b, s), q5_deq2((uint32_t)(b >> 10), s), q5_deq2((uint32_t)(b >> 20), s),
++                      q5_deq2((uint32_t)(b >> 30), s));
+ }
+ __device__ __forceinline__ void put(const Raw5& x, __nv_bfloat16* __restrict__ krow, int h) {
+ #pragma unroll
+-    for (int k = 0; k < 8; ++k)
++    for (int k = 0; k < 8; ++k) {
++        const uint32_t s = (k < 4 ? x.s2 & 0xffffu : x.s2 >> 16) * 0x10001u;
+         *reinterpret_cast<uint4*>(krow + 64 * h + 8 * k) =
+-            q5_deq8(q5_word(x, k), glm_q5::scale_of((unsigned short)(k < 4 ? x.s2 & 0xffffu : x.s2 >> 16)));
+-    *reinterpret_cast<uint4*>(krow + WC + 8 * h) = deq8<true>(x.r.x, x.r.y, x.sr);
++            q5_deq8(q5_word(x, k), *reinterpret_cast<const __nv_bfloat162*>(&s));
++    }
++    *reinterpret_cast<uint4*>(krow + WC + 8 * h) =
++        deq8_i8f(x.r.x, x.r.y, __float2bfloat162_rn(x.sr));
+ }
+ struct Cache5 {
+     const unsigned char* __restrict__ p;
+@@ -519,6 +528,19 @@ extern "C" __global__ void __launch_bounds__(glm_msa::NT, 2)
+                              __nv_bfloat16* __restrict__ out, int H, float scale) {
+     glm_msa::run<true>(qa, glm_msa::Cache5{codes, scales}, nullptr, pos, out, H, 0, scale);
+ }
++// policy bit 13 over the 5-bit rows: the same two, three CTAs an SM
++extern "C" __global__ void __launch_bounds__(glm_msa::NT, 3)
++    tf_glm_msa_w576_q5_f3(const __nv_bfloat16* __restrict__ qa, const unsigned char* __restrict__ codes,
++                          const unsigned char* __restrict__ scales, const int* __restrict__ tokens,
++                          const int* __restrict__ counts, __nv_bfloat16* __restrict__ out, int H, int W, float scale) {
++    glm_msa::run<false>(qa, glm_msa::Cache5{codes, scales}, tokens, counts, out, H, W, scale);
++}
++extern "C" __global__ void __launch_bounds__(glm_msa::NT, 3)
++    tf_glm_msa_w576_dense_q5_f3(const __nv_bfloat16* __restrict__ qa, const unsigned char* __restrict__ codes,
++                                const unsigned char* __restrict__ scales, const int* __restrict__ pos,
++                                __nv_bfloat16* __restrict__ out, int H, float scale) {
++    glm_msa::run<true>(qa, glm_msa::Cache5{codes, scales}, nullptr, pos, out, H, 0, scale);
++}
+ 
+ // glm_moe_dsa's split [q_a | kv_a] in a decode window: every rank's columns gathered as [world][rows][cw] slots, rank
+ // q's slot holding [rows][n_q] (n_q = min(cw, total - q cw): its columns q cw ..), back into dst [rows][total] (rows
+diff --git a/zig/src/families/glm/cuda_dsa_block.zig b/zig/src/families/glm/cuda_dsa_block.zig
+index 0d3d7a7f3..ba8a713e8 100644
+--- a/zig/src/families/glm/cuda_dsa_block.zig
++++ b/zig/src/families/glm/cuda_dsa_block.zig
+@@ -381,8 +381,7 @@ fn msaSparse(set: glue.Set, stream: cuda.Stream, l: Layer, c: Caches, v: Scratch
+     a.add(c.lc);
+     if (c.ls != 0) a.add(c.ls); // KV=fp8: tf_glm_msa_w576_fp8 takes the codes' row scales after them
+     inline for (.{ v.tokens, v.counts, v.ol, @as(c_int, @intCast(l.heads)), @as(c_int, sparse.dsa_width), scale }) |x| a.add(x);
+-    // TF_GLM_KV5: no f3 variant (its bf16 pairs are exact on power-of-two scales only)
+-    try cuda.launch.launch(if (c.ls != 0) (if (latent.kv5()) set.glue.msa_w576_q5 else if (latent.int8()) (if (policy.on(set.policy, .msa_f3)) set.glue.msa_w576_i8_f3 else set.glue.msa_w576_i8) else set.glue.msa_w576_fp8) else set.glue.msa_w576, .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = 128 }, .shared = msa_smem }, stream, &a);
++    try cuda.launch.launch(if (c.ls != 0) (if (latent.kv5()) (if (policy.on(set.policy, .msa_f3)) set.glue.msa_w576_q5_f3 else set.glue.msa_w576_q5) else if (latent.int8()) (if (policy.on(set.policy, .msa_f3)) set.glue.msa_w576_i8_f3 else set.glue.msa_w576_i8) else set.glue.msa_w576_fp8) else set.glue.msa_w576, .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = 128 }, .shared = msa_smem }, stream, &a);
+ }
+ 
+ /// The first `n` prompt rows' dense attention: row r at position pos + r over keys 0 .. pos + r.
+@@ -393,7 +392,7 @@ fn msaDense(set: glue.Set, stream: cuda.Stream, l: Layer, c: Caches, v: Scratch,
+     a.add(c.lc);
+     if (c.ls != 0) a.add(c.ls);
+     inline for (.{ pos, v.ol, @as(c_int, @intCast(l.heads)), scale }) |x| a.add(x);
+-    try cuda.launch.launch(if (c.ls != 0) (if (latent.kv5()) set.glue.msa_w576_dense_q5 else if (latent.int8()) (if (policy.on(set.policy, .msa_f3)) set.glue.msa_w576_dense_i8_f3 else set.glue.msa_w576_dense_i8) else set.glue.msa_w576_dense_fp8) else set.glue.msa_w576_dense, .{ .grid = .{ .x = @intCast(n) }, .block = .{ .x = 128 }, .shared = msa_smem }, stream, &a);
++    try cuda.launch.launch(if (c.ls != 0) (if (latent.kv5()) (if (policy.on(set.policy, .msa_f3)) set.glue.msa_w576_dense_q5_f3 else set.glue.msa_w576_dense_q5) else if (latent.int8()) (if (policy.on(set.policy, .msa_f3)) set.glue.msa_w576_dense_i8_f3 else set.glue.msa_w576_dense_i8) else set.glue.msa_w576_dense_fp8) else set.glue.msa_w576_dense, .{ .grid = .{ .x = @intCast(n) }, .block = .{ .x = 128 }, .shared = msa_smem }, stream, &a);
+ }
+ 
+ fn attnScale(l: Layer) f32 {
+diff --git a/zig/src/families/glm/cuda_glue.zig b/zig/src/families/glm/cuda_glue.zig
+index 069e8d52a..af5b6f41a 100644
+--- a/zig/src/families/glm/cuda_glue.zig
++++ b/zig/src/families/glm/cuda_glue.zig
+@@ -127,7 +127,7 @@ pub const Kernels = struct {
+     chunks_16_w576_i8_skip: cuda.Function, // policy bit 26 (U5x): the dense chunks without their keyless tiles
+     chunks_16_w576_s4_i8: cuda.Function,
+     chunks_16_fused_w576_i8: cuda.Function,
+-    lat_write_q5_w576: cuda.Function, // TF_GLM_KV5: the dsa's 420-byte rows (5-bit Hadamard latent, FP16 scales a 32, int8 rope)
++    lat_write_q5_w576: cuda.Function, // TF_GLM_KV5: the dsa's 420-byte rows (5-bit Hadamard latent, BF16 scales a 32, int8 rope)
+     chunks_16_w576_q5: cuda.Function, // and the chunk kernels over them (dense / sparse, the 128-key split, fused)
+     chunks_16_w576_s4_q5: cuda.Function,
+     chunks_16_fused_w576_q5: cuda.Function,
+@@ -151,6 +151,8 @@ pub const Kernels = struct {
+     msa_w576_dense_i8_f3: cuda.Function,
+     msa_w576_q5: cuda.Function, // TF_GLM_KV5: the msa pair over the 5-bit rows
+     msa_w576_dense_q5: cuda.Function,
++    msa_w576_q5_f3: cuda.Function, // policy bit 13 over the 5-bit rows: three CTAs an SM
++    msa_w576_dense_q5_f3: cuda.Function,
+ 
+     /// tf_glm_dsa_scores_r8's dynamic shared memory: 8 rows x 32 heads x 128 queries, 4 warps x 2 x 16 keys x 128.
+     pub const dsa_scores_r8_smem: u32 = 8 * 32 * 128 * 2 + 4 * 2 * 16 * 128 * 2;
+diff --git a/zig/src/families/glm/cuda_kv8_ref.zig b/zig/src/families/glm/cuda_kv8_ref.zig
+index b13f7ba08..55b67d2a0 100644
+--- a/zig/src/families/glm/cuda_kv8_ref.zig
++++ b/zig/src/families/glm/cuda_kv8_ref.zig
+@@ -107,7 +107,7 @@ test "GLM FP8 KV: DSA power-of-two row scales code the row's max within (128, 25
+ 
+ /// TF_GLM_KV5's row (tf_glm_lat_write_q5_w576, cuda_latent.q5): codes `q5_code_row` bytes, the 512 latent values'
+ /// 5-bit codes as one little-endian bitstream (code k at bits 5k .. 5k + 4, two's complement) then the 64 rope int8
+-/// codes; scales `q5_scale_row` bytes, 16 FP16 then the rope plane's FP32.
++/// codes; scales `q5_scale_row` bytes, 16 BF16 then the rope plane's FP32.
+ pub const q5_latent_bytes = 320;
+ pub const q5_code_row = 384;
+ pub const q5_scale_row = 36;
+@@ -149,7 +149,7 @@ pub fn unpackQ5Bits(lat: *const [q5_latent_bytes]u8, q: *[512]i8) void {
+ }
+ 
+ /// A bf16 dsa row (576 values) as the 5-bit writer stores it: the latent through H / sqrt(512), each 32 values'
+-/// FP16 scale amax / 15 and codes rint(t / scale) within +-15 (0 where the scale is 0); the rope plane the int8 row's.
++/// BF16 scale amax / 15 and codes rint(t / scale) within +-15 (0 where the scale is 0); the rope plane the int8 row's.
+ pub fn packQ5(row: *const [576]u16, codes: *[q5_code_row]u8, scales: *[q5_scale_row]u8) void {
+     var v: [512]f32 = undefined;
+     for (0..512) |d| v[d] = bf(row[d]);
+@@ -158,9 +158,9 @@ pub fn packQ5(row: *const [576]u16, codes: *[q5_code_row]u8, scales: *[q5_scale_
+     for (0..16) |g| {
+         var amax: f32 = 0;
+         for (v[32 * g ..][0..32]) |x| amax = @max(amax, @abs(x));
+-        const h: f16 = @floatCast((amax * q5_hs) / 15.0);
+-        const sc: f32 = h;
+-        std.mem.writeInt(u16, scales[2 * g ..][0..2], @bitCast(h), .little);
++        const h = bfBits((amax * q5_hs) / 15.0);
++        const sc = bf(h);
++        std.mem.writeInt(u16, scales[2 * g ..][0..2], h, .little);
+         for (0..32) |i| {
+             const t = v[32 * g + i] * q5_hs;
+             q[32 * g + i] = if (sc > 0) @intFromFloat(std.math.clamp(rint(t / sc), -15.0, 15.0)) else 0;
+@@ -184,8 +184,7 @@ pub fn unpackQ5(codes: *const [q5_code_row]u8, scales: *const [q5_scale_row]u8,
+     var q: [512]i8 = undefined;
+     unpackQ5Bits(codes[0..q5_latent_bytes], &q);
+     for (0..512) |d| {
+-        const h: f16 = @bitCast(std.mem.readInt(u16, scales[2 * (d / 32) ..][0..2], .little));
+-        out[d] = @as(f32, @floatFromInt(q[d])) * @as(f32, h);
++        out[d] = @as(f32, @floatFromInt(q[d])) * bf(std.mem.readInt(u16, scales[2 * (d / 32) ..][0..2], .little));
+     }
+     const s: f32 = @bitCast(std.mem.readInt(u32, scales[32..36], .little));
+     for (codes[q5_latent_bytes..], out[512..]) |c, *o| o.* = @as(f32, @floatFromInt(@as(i8, @bitCast(c)))) * s;
+@@ -235,8 +234,8 @@ test "GLM FP8 KV: q5 rows hold each rotated value within half its group's step,
+         for (0..512) |d| y[d] = bf(row[d]);
+         fwht512(&y);
+         for (0..512) |d| {
+-            const h: f16 = @bitCast(std.mem.readInt(u16, scales[2 * (d / 32) ..][0..2], .little));
+-            try std.testing.expect(@abs(vals[d] - y[d] * q5_hs) <= @as(f32, h) * 0.5 + 1e-6);
++            const h = bf(std.mem.readInt(u16, scales[2 * (d / 32) ..][0..2], .little));
++            try std.testing.expect(@abs(vals[d] - y[d] * q5_hs) <= h * 0.5 + 1e-6);
+         }
+         var back: [512]f32 = vals[0..512].*;
+         fwht512(&back);
+diff --git a/zig/src/families/glm/cuda_latent.zig b/zig/src/families/glm/cuda_latent.zig
+index 77479217b..13533029c 100644
+--- a/zig/src/families/glm/cuda_latent.zig
++++ b/zig/src/families/glm/cuda_latent.zig
+@@ -137,7 +137,7 @@ test "TF_GLM_KV_EMUL: the kernel's word and the recency tier, and a malformed se
+ 
+ /// TF_GLM_KV5=1 (with --kv-cache fp8 and TF_GLM_KV8_INT8=1, glm_moe_dsa): the dsa's 8-bit rows become 420-byte rows,
+ /// the 512 latent values as signed 5-bit codes in the rotated domain y = H x (H the 512-point Sylvester Hadamard over
+-/// sqrt(512)) with one FP16 scale amax / 15 per 32 values, the 64 rope values the int8 row's (tf_glm_lat_write_q5_w576).
++/// sqrt(512)) with one BF16 scale amax / 15 per 32 values, the 64 rope values the int8 row's (tf_glm_lat_write_q5_w576).
+ /// The queries go through H once a layer after their absorb and the context back through H before expand_v (rotate).
+ pub fn kv5() bool {
+     const v = std.c.getenv("TF_GLM_KV5") orelse return false;
+@@ -146,12 +146,12 @@ pub fn kv5() bool {
+ 
+ /// The 5-bit row's two planes (glm_glue_latent.cuh's glm_q5 holds the same numbers): codes `code_row` bytes a row, the
+ /// latent bitstream (code k at bits 5k .. 5k + 4, little-endian, two's complement) then the 64 rope int8 codes; scales
+-/// `scale_row` bytes a row, the 16 FP16 latent scales then the rope plane's FP32 power-of-two scale at `rope_scale`.
++/// `scale_row` bytes a row, the 16 BF16 latent scales then the rope plane's FP32 power-of-two scale at `rope_scale`.
+ pub const q5 = struct {
+     pub const latent_bytes = 512 * 5 / 8; // 320
+     pub const code_row = latent_bytes + 64; // 384
+     pub const group = 32; // rotated values a scale
+-    pub const rope_scale = 512 / group * 2; // 32: the FP16 scales' bytes, then the rope's FP32
++    pub const rope_scale = 512 / group * 2; // 32: the BF16 scales' bytes, then the rope's FP32
+     pub const scale_row = rope_scale + 4; // 36
+ };
+ 
+diff --git a/zig/src/families/glm/cuda_native.zig b/zig/src/families/glm/cuda_native.zig
+index ae315b295..3d15df9bb 100644
+--- a/zig/src/families/glm/cuda_native.zig
++++ b/zig/src/families/glm/cuda_native.zig
+@@ -197,7 +197,7 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
+         std.log.err("TF_GLM_KV5=1 needs --kv-cache fp8 (the 5-bit rows are the 8-bit cache's format)", .{});
+         return error.BadSetting;
+     }
+-    if (set.kv5) std.log.info("TF_GLM_KV5: dsa rows of {d} bytes (5-bit Hadamard latent, {d} FP16 scales, int8 rope)", .{ latent_mod.q5.code_row + latent_mod.q5.scale_row, 512 / latent_mod.q5.group });
++    if (set.kv5) std.log.info("TF_GLM_KV5: dsa rows of {d} bytes (5-bit Hadamard latent, {d} BF16 scales, int8 rope)", .{ latent_mod.q5.code_row + latent_mod.q5.scale_row, 512 / latent_mod.q5.group });
+     return startup.open(io, p, if (std.c.getenv("TF_KV_PAGES")) |v| std.mem.span(v) else null, set, cuda.tp_watch, StartArgs{ .gpa = gpa, .io = io, .ctx = ctx, .dir = dir, .o = o, .p = p, .roce_bytes = roce_bytes }, openRank);
+ }
+ 
+-- 
+2.43.0
+

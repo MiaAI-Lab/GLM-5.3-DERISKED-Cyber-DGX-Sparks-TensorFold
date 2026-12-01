@@ -236,6 +236,7 @@ Every setting and its default is in `scripts/config.sh`; your overrides go in `s
 | `NEON_STACK` | `1` | the unified and neon optimization switches (see "The engine patches"), set by `./start.sh` for K4 and Derisked and by `./start-tp6.sh` for every format; `0` turns them all off |
 | `DRAFTER` | `dflash2` | Inco AI's DFlash2; `dspark` Red Hat AI's DSpark speculator; `mtp` the checkpoint's MTP head, where it has one; `none` |
 | `KV` / `KV8_CODES` | `fp8` / `int8` | 8-bit KV with int8 codes and two power-of-two scales a row (row error 0.96%); `KV=bf16` opts out |
+| `KV8_CODES=q5` | off | opt-in 5-bit KV rows (patches 0245-0249): the latent's 512 values after a Hadamard rotation as 5-bit codes with a BF16 scale per 32, the rope's 64 as int8; 420 bytes a layer a token against 584 (38,136 a token a rank against 50,928, about 1.3x the tokens in the same memory). Needs `KV=fp8`, `KV_PAGES=off`, `KV_SPLIT=0`, `KV_SHARD=0` |
 | `KV_SPLIT` | `0` | `1`: each token's KV rows on one rank, 2.5x the window, about 10% slower |
 | `SLOT_RESUME` | `1` | a new prompt on the same slot resumes where the previous prompt still matches (agent loops) |
 | `SHARED_KV` / `PARALLEL` | six Sparks `1` / `4`; four Sparks `0` / `1` | streams at once on one shared KV pool (see "Concurrency") |
@@ -372,6 +373,7 @@ recipes; every patch not listed under other authors below):
 | 0235 | [@devopsfortunato](https://github.com/devopsfortunato), backported by [@laidick](https://github.com/laidick) | [#2276](https://github.com/ashhart/TensorFold/pull/2276), [Flash recipe #20](https://github.com/MiaAI-Lab/GLM-5.3-Flash-DGX-Sparks-1104/pull/20) |
 | 0237 | Ash Hart ([@ashhart](https://github.com/ashhart)), backported by [@wangtianwen07](https://github.com/wangtianwen07) | [#2442](https://github.com/ashhart/TensorFold/pull/2442), [Flash recipe #41](https://github.com/MiaAI-Lab/GLM-5.3-Flash-DGX-Sparks-1104/pull/41) |
 | 0243-0244 | [@javierbits](https://github.com/javierbits) | The L2 prefetch sites reading to the next site (policy bit 21); a ring of four taking the split `[q_a \| kv_a]` slices |
+| 0245-0251 | [@javierbits](https://github.com/javierbits) | Opt-in 5-bit KV rows (`KV8_CODES=q5`), after [gr8](https://github.com/kindlingai/gr8)'s Hadamard plus low-bit KV idea; `TF_GLM_DUMP_FROM` (0250); the int8 dense decode skip's wait on entry (0251) |
 
 **Switchless ring.** [@javierbits](https://github.com/javierbits) ([#6](https://github.com/MiaAI-Lab/GLM-5.3-DERISKED-Cyber-DGX-Sparks-TensorFold/pull/6)):
 the launcher for four Sparks cabled as a ring with no switch (`./start-switchless.sh`) and its default of carrying the

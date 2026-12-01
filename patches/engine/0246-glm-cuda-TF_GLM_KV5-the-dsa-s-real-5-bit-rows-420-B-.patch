@@ -1,0 +1,1330 @@
+From 8268a81beead6adcb8465fadd5f418a9a3f09525 Mon Sep 17 00:00:00 2001
+From: port <port@local>
+Date: Mon, 30 Nov 2026 19:43:31 +0000
+Subject: [PATCH] glm cuda: TF_GLM_KV5, the dsa's real 5-bit rows (420 B:
+ Hadamard latent, FP16 scales a 32, int8 rope)
+
+---
+ zig/kernels/cuda/glm_glue_attn.cuh            | 100 ++++++++++--
+ zig/kernels/cuda/glm_glue_latent.cuh          | 119 ++++++++++++++
+ zig/kernels/cuda/glm_glue_msa.cuh             |  71 ++++++++
+ zig/src/families/glm/cuda_disk_image.zig      |  26 ++-
+ zig/src/families/glm/cuda_dsa_block.zig       |   8 +-
+ zig/src/families/glm/cuda_glue.zig            |  10 ++
+ zig/src/families/glm/cuda_kv8_ref.zig         | 152 ++++++++++++++++++
+ .../families/glm/cuda_kv8_snapshot_test.zig   | 115 ++++++++++++-
+ zig/src/families/glm/cuda_kv8_test.zig        | 139 +++++++++++++++-
+ zig/src/families/glm/cuda_kv_split.zig        |   1 +
+ zig/src/families/glm/cuda_latent.zig          |  66 ++++++--
+ zig/src/families/glm/cuda_native.zig          |   6 +
+ zig/src/families/glm/cuda_ranks.zig           |  27 +++-
+ zig/src/families/glm/cuda_snapshot_layout.zig |   8 +-
+ zig/src/families/glm/cuda_state.zig           |   8 +-
+ 15 files changed, 810 insertions(+), 46 deletions(-)
+
+diff --git a/zig/kernels/cuda/glm_glue_attn.cuh b/zig/kernels/cuda/glm_glue_attn.cuh
+index 337334510..2a17689d4 100644
+--- a/zig/kernels/cuda/glm_glue_attn.cuh
++++ b/zig/kernels/cuda/glm_glue_attn.cuh
+@@ -75,12 +75,16 @@ constexpr int wide_smem() {
+ // SKIP (U5x, GLM policy bit 26): a chunk's loop ends at its last tile holding a visible key. A tile with none scores
+ // -inf throughout: tm = -inf, alpha = 1, p = 0, so it leaves m, l and o as they were (o + 0 . V over zero-filled keys);
+ // skipping it gives the same values (byte-compared offline, glm skip test).
+-template <int HB, bool FP8 = false, bool PAGED8 = false, int LWV = LW, int CHL = CH, bool I8 = false, bool SKIP = false>
++// Q5 (TF_GLM_KV5): the dsa's 5-bit rows (glm_q5's planes); a latent unit decodes its 8 codes from 40 bits, a rope unit
++// as I8. The tile's values are glm_q5::value rounded to bf16, so the attention is the bf16 kernel's on those rows.
++template <int HB, bool FP8 = false, bool PAGED8 = false, int LWV = LW, int CHL = CH, bool I8 = false, bool SKIP = false,
++          bool Q5 = false>
+ __device__ void chunks_wide(const __nv_bfloat16* qa, const __nv_bfloat16* lc, const int* pos, const int* tok,
+                             const int* cnt, float* po, float* pm, float* pl, int64_t rows, int64_t heads, int64_t w,
+                             float scale, int sparse, const int* pt, int64_t pstep, const float* scales = nullptr,
+                             int64_t rr = -1, int64_t cc = -1) {
+   constexpr int MT = HB / 16;
++  static_assert(!Q5 || (FP8 && !PAGED8 && !I8 && LWV == DSA_LW), "5-bit rows: the dsa's unpaged 8-bit cache only");
+   extern __shared__ __align__(16) unsigned char smem[];
+   __nv_bfloat16* qs = reinterpret_cast<__nv_bfloat16*>(smem);
+   __nv_bfloat16* kvs = qs + HB * LWV;
+@@ -138,9 +142,23 @@ __device__ void chunks_wide(const __nv_bfloat16* qa, const __nv_bfloat16* lc, co
+       const int64_t ki = first + key;
+       const bool ok = sparse ? ki < n : ki <= limit;
+       const int64_t src = ok ? (sparse ? (int64_t)tok[r * w + ki] : ki) : 0;
+-      raw[i] = ok ? __ldg(reinterpret_cast<const uint2*>(codes8 + src * LWV + u * 8)) : make_uint2(0u, 0u);
+-      // I8: two scales a row, the latent's then the rope plane's (units 64.. of a 576-wide row)
+-      rsc[i] = ok ? (I8 ? __ldg(scales8 + src * 2 + (u >= LW / 8 ? 1 : 0)) : __ldg(scales8 + src)) : 1.0f;
++      if constexpr (Q5) {
++        // a latent unit's 40 bits and its FP16 scale (8 codes: a quarter of a scale's group), or a rope unit's 8 int8
++        // codes and the rope plane's FP32 scale; a masked key's zero bits are codes 0
++        const unsigned char* crow = codes8 + src * glm_q5::CODE_ROW;
++        const unsigned char* srow = reinterpret_cast<const unsigned char*>(scales8) + src * glm_q5::SCALE_ROW;
++        if (u < LW / 8) {  // raw: the unit's two words; rsc: its FP16 scale's bits, both converted in store8
++          raw[i] = ok ? glm_q5::unit_load(crow, u) : make_uint2(0u, 0u);
++          rsc[i] = __int_as_float(ok ? (int)glm_q5::scale_bits(srow, u * 8 / glm_q5::GROUP) : 0);
++        } else {
++          raw[i] = ok ? __ldg(reinterpret_cast<const uint2*>(crow + glm_q5::LAT_BYTES + (u - LW / 8) * 8)) : make_uint2(0u, 0u);
++          rsc[i] = ok ? glm_q5::rope_scale(srow) : 1.0f;
++        }
++      } else {
++        raw[i] = ok ? __ldg(reinterpret_cast<const uint2*>(codes8 + src * LWV + u * 8)) : make_uint2(0u, 0u);
++        // I8: two scales a row, the latent's then the rope plane's (units 64.. of a 576-wide row)
++        rsc[i] = ok ? (I8 ? __ldg(scales8 + src * 2 + (u >= LW / 8 ? 1 : 0)) : __ldg(scales8 + src)) : 1.0f;
++      }
+     }
+   };
+   auto store8 = [&](int tile) {
+@@ -148,11 +166,20 @@ __device__ void chunks_wide(const __nv_bfloat16* qa, const __nv_bfloat16* lc, co
+ #pragma unroll
+     for (int i = 0; i < UPT; ++i) {
+       const int idx = t + i * CHUNK_THREADS, key = idx / (LWV / 8), u = idx % (LWV / 8);
++      if constexpr (Q5) {
++        if (u < LW / 8) {
++          const uint64_t b = glm_q5::unit_bits(raw[i], u);
++          const float sc = glm_q5::scale_of((unsigned short)__float_as_int(rsc[i]));
++#pragma unroll
++          for (int j = 0; j < 8; ++j) dst[wof(key, u) + j] = __float2bfloat16_rn(glm_q5::value(b, j, sc));
++          continue;
++        }
++      }
+       const uint32_t wv[2] = {raw[i].x, raw[i].y};
+ #pragma unroll
+       for (int j = 0; j < 8; j += 2) {
+         const uint16_t bits = (uint16_t)((wv[j / 4] >> (8 * (j % 4))) & 0xffffu);  // codes j, j + 1 (little-endian)
+-        const float2 v = codes2<I8>(bits);
++        const float2 v = codes2<I8 || Q5>(bits);
+         dst[wof(key, u) + j] = __float2bfloat16_rn(__fmul_rn(v.x, rsc[i]));
+         dst[wof(key, u) + j + 1] = __float2bfloat16_rn(__fmul_rn(v.y, rsc[i]));
+       }
+@@ -314,12 +341,13 @@ __device__ void chunks_wide(const __nv_bfloat16* qa, const __nv_bfloat16* lc, co
+ // in turn, each computed as chunks_wide's own block computes it (fresh m, l, o; the same code, copied, so chunks_wide's
+ // kernels keep their bytes), then merged into the row's running result by tf_glm_merge's sequence, chunk by chunk;
+ // out bf16 [rows][heads][LW] as tf_glm_merge writes it, and count-0 rows left alone. No partials.
+-template <int HB, bool FP8 = false, bool PAGED8 = false, int LWV = LW, bool I8 = false>
++template <int HB, bool FP8 = false, bool PAGED8 = false, int LWV = LW, bool I8 = false, bool Q5 = false>
+ __device__ void chunks_fused(const __nv_bfloat16* qa, const __nv_bfloat16* lc, const int* pos, const int* tok,
+                             const int* cnt, float* po, float* pm, float* pl, int64_t rows, int64_t heads, int64_t w,
+                             float scale, int sparse, const int* pt, int64_t pstep, const float* scales = nullptr,
+                             __nv_bfloat16* out = nullptr, int nch = 1) {
+   constexpr int MT = HB / 16;
++  static_assert(!Q5 || (FP8 && !PAGED8 && !I8 && LWV == DSA_LW), "5-bit rows: the dsa's unpaged 8-bit cache only");
+   extern __shared__ __align__(16) unsigned char smem[];
+   __nv_bfloat16* qs = reinterpret_cast<__nv_bfloat16*>(smem);
+   __nv_bfloat16* kvs = qs + HB * LWV;
+@@ -380,9 +408,23 @@ __device__ void chunks_fused(const __nv_bfloat16* qa, const __nv_bfloat16* lc, c
+       const int64_t ki = first + key;
+       const bool ok = sparse ? ki < n : ki <= limit;
+       const int64_t src = ok ? (sparse ? (int64_t)tok[r * w + ki] : ki) : 0;
+-      raw[i] = ok ? __ldg(reinterpret_cast<const uint2*>(codes8 + src * LWV + u * 8)) : make_uint2(0u, 0u);
+-      // I8: two scales a row, the latent's then the rope plane's (units 64.. of a 576-wide row)
+-      rsc[i] = ok ? (I8 ? __ldg(scales8 + src * 2 + (u >= LW / 8 ? 1 : 0)) : __ldg(scales8 + src)) : 1.0f;
++      if constexpr (Q5) {
++        // a latent unit's 40 bits and its FP16 scale (8 codes: a quarter of a scale's group), or a rope unit's 8 int8
++        // codes and the rope plane's FP32 scale; a masked key's zero bits are codes 0
++        const unsigned char* crow = codes8 + src * glm_q5::CODE_ROW;
++        const unsigned char* srow = reinterpret_cast<const unsigned char*>(scales8) + src * glm_q5::SCALE_ROW;
++        if (u < LW / 8) {  // raw: the unit's two words; rsc: its FP16 scale's bits, both converted in store8
++          raw[i] = ok ? glm_q5::unit_load(crow, u) : make_uint2(0u, 0u);
++          rsc[i] = __int_as_float(ok ? (int)glm_q5::scale_bits(srow, u * 8 / glm_q5::GROUP) : 0);
++        } else {
++          raw[i] = ok ? __ldg(reinterpret_cast<const uint2*>(crow + glm_q5::LAT_BYTES + (u - LW / 8) * 8)) : make_uint2(0u, 0u);
++          rsc[i] = ok ? glm_q5::rope_scale(srow) : 1.0f;
++        }
++      } else {
++        raw[i] = ok ? __ldg(reinterpret_cast<const uint2*>(codes8 + src * LWV + u * 8)) : make_uint2(0u, 0u);
++        // I8: two scales a row, the latent's then the rope plane's (units 64.. of a 576-wide row)
++        rsc[i] = ok ? (I8 ? __ldg(scales8 + src * 2 + (u >= LW / 8 ? 1 : 0)) : __ldg(scales8 + src)) : 1.0f;
++      }
+     }
+   };
+   auto store8 = [&](int tile) {
+@@ -390,11 +432,20 @@ __device__ void chunks_fused(const __nv_bfloat16* qa, const __nv_bfloat16* lc, c
+ #pragma unroll
+     for (int i = 0; i < UPT; ++i) {
+       const int idx = t + i * CHUNK_THREADS, key = idx / (LWV / 8), u = idx % (LWV / 8);
++      if constexpr (Q5) {
++        if (u < LW / 8) {
++          const uint64_t b = glm_q5::unit_bits(raw[i], u);
++          const float sc = glm_q5::scale_of((unsigned short)__float_as_int(rsc[i]));
++#pragma unroll
++          for (int j = 0; j < 8; ++j) dst[wof(key, u) + j] = __float2bfloat16_rn(glm_q5::value(b, j, sc));
++          continue;
++        }
++      }
+       const uint32_t wv[2] = {raw[i].x, raw[i].y};
+ #pragma unroll
+       for (int j = 0; j < 8; j += 2) {
+         const uint16_t bits = (uint16_t)((wv[j / 4] >> (8 * (j % 4))) & 0xffffu);  // codes j, j + 1 (little-endian)
+-        const float2 v = codes2<I8>(bits);
++        const float2 v = codes2<I8 || Q5>(bits);
+         dst[wof(key, u) + j] = __float2bfloat16_rn(__fmul_rn(v.x, rsc[i]));
+         dst[wof(key, u) + j + 1] = __float2bfloat16_rn(__fmul_rn(v.y, rsc[i]));
+       }
+@@ -776,6 +827,35 @@ extern "C" __global__ void __launch_bounds__(256)
+                                                                   heads, w, scale, 1, nullptr, 0, scales, out, nch);
+ }
+ 
++// TF_GLM_KV5=1: the dsa's 5-bit rows (tf_glm_lat_write_q5_w576, glm_q5's planes), arguments as the _i8 kernels'.
++extern "C" __global__ void __launch_bounds__(256)
++    tf_glm_chunks_16_w576_q5(const __nv_bfloat16* qa, const unsigned char* lc, const float* scales, const int* pos,
++                             const int* tok, const int* cnt, float* po, float* pm, float* pl, int64_t rows,
++                             int64_t heads, int64_t w, float scale, int sparse) {
++  glm_triton::pdl_enter();
++  glm_attn::chunks_wide<16, true, false, glm_attn::DSA_LW, glm_attn::CH, false, false, true>(
++      qa, reinterpret_cast<const __nv_bfloat16*>(lc), pos, tok, cnt, po, pm, pl, rows, heads, w, scale, sparse, nullptr,
++      0, scales);
++}
++extern "C" __global__ void __launch_bounds__(256)
++    tf_glm_chunks_16_w576_s4_q5(const __nv_bfloat16* qa, const unsigned char* lc, const float* scales,
++                                const int* pos, const int* tok, const int* cnt, float* po, float* pm, float* pl,
++                                int64_t rows, int64_t heads, int64_t w, float scale, int sparse) {
++  glm_triton::pdl_enter();
++  glm_attn::chunks_wide<16, true, false, glm_attn::DSA_LW, glm_attn::CH / 4, false, false, true>(
++      qa, reinterpret_cast<const __nv_bfloat16*>(lc), pos, tok, cnt, po, pm, pl, rows, heads, w, scale, sparse,
++      nullptr, 0, scales);
++}
++extern "C" __global__ void __launch_bounds__(256)
++    tf_glm_chunks_16_fused_w576_q5(const __nv_bfloat16* qa, const unsigned char* lc, const float* scales,
++                                   const int* tok, const int* cnt, __nv_bfloat16* out, int64_t rows, int64_t heads,
++                                   int64_t w, float scale, int nch) {
++  glm_triton::pdl_enter();
++  glm_attn::chunks_fused<16, true, false, glm_attn::DSA_LW, false, true>(
++      qa, reinterpret_cast<const __nv_bfloat16*>(lc), nullptr, tok, cnt, nullptr, nullptr, nullptr, rows, heads, w,
++      scale, 1, nullptr, 0, scales, out, nch);
++}
++
+ // latent._merge, block (row, head), 128 threads: chunks merged in order, o / l by div.full; skips sparse count-0 rows.
+ extern "C" __global__ void __launch_bounds__(128)
+     tf_glm_merge(const float* po, const float* pm, const float* pl, __nv_bfloat16* out, const int* cnt, int64_t rows,
+diff --git a/zig/kernels/cuda/glm_glue_latent.cuh b/zig/kernels/cuda/glm_glue_latent.cuh
+index 14ad4c685..49795e240 100644
+--- a/zig/kernels/cuda/glm_glue_latent.cuh
++++ b/zig/kernels/cuda/glm_glue_latent.cuh
+@@ -326,3 +326,122 @@ extern "C" __global__ void __launch_bounds__(576)
+   if (d == 0) scales[2 * at] = s;
+   if (d == L) scales[2 * at + 1] = s;
+ }
++
++// TF_GLM_KV5=1: the dsa's 420-byte rows. Two planes as the int8 rows' (codes at lc, scales at ls = lc + rows x
++// CODE_ROW), every size here and in cuda_latent.q5:
++//   codes  CODE_ROW (384) bytes a row: the 512 latent values' signed 5-bit codes as one little-endian bitstream (code k
++//          at bits 5k .. 5k + 4, two's complement: zero bytes are code 0), 320 bytes, then the 64 rope int8 codes;
++//   scales SCALE_ROW (36) bytes a row: 16 FP16 scales (one per GROUP rotated values), then the rope plane's FP32
++//          power-of-two scale (the int8 writer's) at ROPE_SCALE.
++// The latent codes are in the rotated domain y = H x (H the 512-point Sylvester Hadamard over sqrt(512)); a reader's
++// value is (float)code times its scale in fp32 (exact: at most 15 significant bits), rounded to bf16 for its tile.
++namespace glm_q5 {
++constexpr int L = 512, LAT_BYTES = L * 5 / 8, CODE_ROW = LAT_BYTES + 64, GROUP = 32;
++constexpr int ROPE_SCALE = L / GROUP * 2, SCALE_ROW = ROPE_SCALE + 4, QMAX = 15;
++constexpr float HS = 0.044194173824159216f;  // 1 / sqrt(512), 0245's constant
++static_assert(LAT_BYTES == 320 && CODE_ROW == 384 && SCALE_ROW == 36, "cuda_latent.q5's numbers");
++// a 5-bit two's-complement code (the low 5 bits of b) as an int
++__device__ __forceinline__ int sx(uint32_t b) { return (int)((b & 31u) ^ 16u) - 16; }
++// a codes row's 8-code unit u (codes 8u .. 8u + 7): the two aligned u32 from byte 5u & ~3 that hold its 40 bits (loaded
++// only: the readers issue every load of a tile before they convert any), then those bits from them (unit_bits)
++__device__ __forceinline__ uint2 unit_load(const unsigned char* row, int u) {
++  const uint32_t* p = reinterpret_cast<const uint32_t*>(row + ((5 * u) & ~3));
++  return make_uint2(__ldg(p), __ldg(p + 1));
++}
++__device__ __forceinline__ uint64_t unit_bits(uint2 raw, int u) {
++  return ((((uint64_t)raw.y) << 32) | raw.x) >> (8 * ((5 * u) & 3));
++}
++// code j (0..7) of a unit's bits times its scale: the value every 5-bit reader takes (fp32, then its own bf16 round)
++__device__ __forceinline__ float value(uint64_t bits, int j, float s) {
++  return __fmul_rn((float)sx((uint32_t)(bits >> (5 * j))), s);
++}
++// a scales row's FP16 scale g (rotated values 32 g .. 32 g + 31) as loaded, as a float, and its rope plane's FP32 scale
++__device__ __forceinline__ unsigned short scale_bits(const unsigned char* srow, int g) {
++  return __ldg(reinterpret_cast<const unsigned short*>(srow) + g);
++}
++__device__ __forceinline__ float scale_of(unsigned short bits) { return __half2float(__ushort_as_half(bits)); }
++__device__ __forceinline__ float rope_scale(const unsigned char* srow) {
++  return __ldg(reinterpret_cast<const float*>(srow + ROPE_SCALE));
++}
++}  // namespace glm_q5
++
++// The writer, 576 threads a row: the latent's FWHT and codes are tf_glm_lat_write_i8_w576_emu's pass 0 op for op
++// (bits 5, group 32: its butterflies, t = v / sqrt(512), the group's scale fp16(amax / 15), codes rint(t / scale) held
++// to +-15, 0 where the scale is 0), so H of the dequantized latent is the emulation's value before its int8 stage; the
++// rope values and their scale are tf_glm_lat_write_i8_w576's.
++extern "C" __global__ void __launch_bounds__(576)
++    tf_glm_lat_write_q5_w576(const __nv_bfloat16* lat, int64_t stride, unsigned char* cache, unsigned char* scales,
++                             const int* pos) {
++  constexpr int W = 576, L = glm_q5::L;
++  const int64_t r = blockIdx.x, at = (int64_t)pos[0] + r;
++  const int d = threadIdx.x;
++  __shared__ float v[L];
++  __shared__ float red[W / 32];
++  __shared__ unsigned char q[L];
++  const float x = __bfloat162float(lat[r * stride + d]);
++  if (d < L) v[d] = x;
++  __syncthreads();
++  for (int h = 1; h < L; h <<= 1) {
++    float t = 0.0f;
++    if (d < L) t = (d & h) ? __fsub_rn(v[d ^ h], v[d]) : __fadd_rn(v[d], v[d ^ h]);
++    __syncthreads();
++    if (d < L) v[d] = t;
++    __syncthreads();
++  }
++  // a latent warp's 32 values are one scale's group; warps 16, 17 the rope plane's 64 (unrotated)
++  float amax = d < L ? fabsf(v[d]) : fabsf(x);
++#pragma unroll
++  for (int o = 16; o > 0; o /= 2) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
++  if ((d & 31) == 0) red[d >> 5] = amax;
++  __syncthreads();
++  unsigned char* row = cache + at * glm_q5::CODE_ROW;
++  unsigned char* srow = scales + at * glm_q5::SCALE_ROW;
++  if (d < L) {
++    const float t = __fmul_rn(v[d], glm_q5::HS);
++    const __half h = __float2half_rn(__fdiv_rn(__fmul_rn(amax, glm_q5::HS), (float)glm_q5::QMAX));
++    const float sc = __half2float(h);
++    const float qmax = (float)glm_q5::QMAX;
++    const int c = sc > 0.0f ? (int)fminf(fmaxf(rintf(__fdiv_rn(t, sc)), -qmax), qmax) : 0;
++    q[d] = (unsigned char)(c & 31);
++    if ((d & 31) == 0) reinterpret_cast<unsigned short*>(srow)[d >> 5] = __half_as_ushort(h);
++  } else {
++    amax = fmaxf(red[16], red[17]);
++    const int bits = __float_as_int(__fdiv_rn(amax, 127.0f));
++    int e = ((bits >> 23) & 0xFF) + ((bits & 0x7FFFFF) != 0 ? 1 : 0);
++    e = min(max(e, 1), 254);
++    const float s = __int_as_float(e << 23), inv = __int_as_float((254 - e) << 23);
++    const int qi = max(-127, min(127, __float2int_rn(__fmul_rn(x, inv))));
++    row[glm_q5::LAT_BYTES + d - L] = (unsigned char)(int8_t)qi;
++    if (d == L) *reinterpret_cast<float*>(srow + glm_q5::ROPE_SCALE) = s;
++  }
++  __syncthreads();
++  // byte d of the bitstream: bits 8d .. 8d + 7, from the codes that overlap them
++  if (d < glm_q5::LAT_BYTES) {
++    const int b0 = 8 * d;
++    uint32_t acc = 0;
++    for (int k = b0 / 5; k <= (b0 + 7) / 5; ++k) {
++      const int sh = 5 * k - b0;
++      acc |= sh >= 0 ? (uint32_t)q[k] << sh : (uint32_t)q[k] >> -sh;
++    }
++    row[d] = (unsigned char)(acc & 0xffu);
++  }
++}
++
++// TF_GLM_KV5: vector blockIdx.x's first 512 bf16 values (vectors `stride` values apart) through H / sqrt(512) in place,
++// the writer's butterflies: the absorbed queries into the rows' rotated domain, the attention's context back out (H is
++// symmetric and its own inverse). 512 threads, a vector a block.
++extern "C" __global__ void __launch_bounds__(512) tf_glm_fwht_512(__nv_bfloat16* x, int64_t stride) {
++  constexpr int L = glm_q5::L;
++  __shared__ float v[L];
++  const int d = threadIdx.x;
++  __nv_bfloat16* p = x + (int64_t)blockIdx.x * stride;
++  v[d] = __bfloat162float(p[d]);
++  __syncthreads();
++  for (int h = 1; h < L; h <<= 1) {
++    const float t = (d & h) ? __fsub_rn(v[d ^ h], v[d]) : __fadd_rn(v[d], v[d ^ h]);
++    __syncthreads();
++    v[d] = t;
++    __syncthreads();
++  }
++  p[d] = __float2bfloat16_rn(__fmul_rn(v[d], glm_q5::HS));
++}
+diff --git a/zig/kernels/cuda/glm_glue_msa.cuh b/zig/kernels/cuda/glm_glue_msa.cuh
+index d8aa9da63..cdf3b5135 100644
+--- a/zig/kernels/cuda/glm_glue_msa.cuh
++++ b/zig/kernels/cuda/glm_glue_msa.cuh
+@@ -227,6 +227,63 @@ struct Cache8IF {
+     }
+ };
+ 
++// TF_GLM_KV5=1: the dsa's 5-bit rows (glm_glue_latent.cuh's glm_q5 planes). A lane's 64 latent columns 128 w + 64 h ..
++// are 40 bitstream bytes at 80 w + 40 h (8-aligned: five 8-byte loads), its two FP16 scales one u32 at 8 w + 4 h of the
++// scales row; its 8 rope codes and the rope scale as Cache8I's. put() writes glm_q5::value rounded to bf16, the chunk
++// kernels' tile values, so the key region and all that follows are the bf16 kernel's on the dequantized rows.
++struct Raw5 {
++    uint32_t c[10];  // the 64 codes' 320 bits: 8-code word k at bits 40 k
++    uint2 r;
++    uint32_t s2;  // the FP16 scales of codes 0..31 (low half) and 32..63 (high), as loaded
++    float sr;     // the rope plane's
++};
++// word k (8 codes) of a lane's bits: 40 bits from bit 40 k (k constant after unrolling)
++__device__ __forceinline__ uint64_t q5_word(const Raw5& x, int k) {
++    const int lo = (40 * k) >> 5, sh = (40 * k) & 31;
++    return ((((uint64_t)x.c[lo + 1]) << 32) | x.c[lo]) >> sh;
++}
++__device__ __forceinline__ uint4 q5_deq8(uint64_t b, float s) {
++    return make_uint4(pack_bf16(glm_q5::value(b, 0, s), glm_q5::value(b, 1, s)),
++                      pack_bf16(glm_q5::value(b, 2, s), glm_q5::value(b, 3, s)),
++                      pack_bf16(glm_q5::value(b, 4, s), glm_q5::value(b, 5, s)),
++                      pack_bf16(glm_q5::value(b, 6, s), glm_q5::value(b, 7, s)));
++}
++__device__ __forceinline__ void put(const Raw5& x, __nv_bfloat16* __restrict__ krow, int h) {
++#pragma unroll
++    for (int k = 0; k < 8; ++k)
++        *reinterpret_cast<uint4*>(krow + 64 * h + 8 * k) =
++            q5_deq8(q5_word(x, k), glm_q5::scale_of((unsigned short)(k < 4 ? x.s2 & 0xffffu : x.s2 >> 16)));
++    *reinterpret_cast<uint4*>(krow + WC + 8 * h) = deq8<true>(x.r.x, x.r.y, x.sr);
++}
++struct Cache5 {
++    const unsigned char* __restrict__ p;
++    const unsigned char* __restrict__ sc;
++    using R = Raw5;
++    __device__ __forceinline__ void load(Raw5& x, int tok, int w, int h) const {
++        if (tok < 0) {  // zero bits: codes 0
++#pragma unroll
++            for (int i = 0; i < 10; ++i) x.c[i] = 0u;
++            x.r = make_uint2(0u, 0u);
++            x.s2 = 0u;
++            x.sr = 1.f;
++            return;
++        }
++        const unsigned char* row = p + (long long)tok * glm_q5::CODE_ROW;
++        const uint2* src = reinterpret_cast<const uint2*>(row + (WC * w + 64 * h) * 5 / 8);
++#pragma unroll
++        for (int i = 0; i < 5; ++i) {
++            const uint2 v = __ldg(src + i);
++            x.c[2 * i] = v.x;
++            x.c[2 * i + 1] = v.y;
++        }
++        x.r = __ldg(reinterpret_cast<const uint2*>(row + glm_q5::LAT_BYTES + WR * w + 8 * h));
++        const unsigned char* srow = sc + (long long)tok * glm_q5::SCALE_ROW;
++        x.s2 = __ldg(reinterpret_cast<const uint32_t*>(srow + 2 * ((WC * w + 64 * h) / glm_q5::GROUP)));
++        x.sr = glm_q5::rope_scale(srow);
++    }
++};
++static_assert(WC * 5 / 8 == 80 && 64 * 5 / 8 == 40 && 64 == 2 * glm_q5::GROUP, "a lane's 5-bit bytes and its two scales");
++
+ // one tile of KT keys at t0: store the lane's raw values (then load the next tile's into them), the warp's partial
+ // scores, their sum over the warps in warp order, the online softmax and the warp's columns of O += P V
+ template <bool DENSE, class C>
+@@ -449,6 +506,20 @@ extern "C" __global__ void __launch_bounds__(glm_msa::NT, 3)
+     glm_msa::run<true>(qa, glm_msa::Cache8IF{codes, scales}, nullptr, pos, out, H, 0, scale);
+ }
+ 
++// TF_GLM_KV5=1: the same two over the 5-bit rows (codes [positions][384] u8, scales [positions][36] u8)
++extern "C" __global__ void __launch_bounds__(glm_msa::NT, 2)
++    tf_glm_msa_w576_q5(const __nv_bfloat16* __restrict__ qa, const unsigned char* __restrict__ codes,
++                       const unsigned char* __restrict__ scales, const int* __restrict__ tokens,
++                       const int* __restrict__ counts, __nv_bfloat16* __restrict__ out, int H, int W, float scale) {
++    glm_msa::run<false>(qa, glm_msa::Cache5{codes, scales}, tokens, counts, out, H, W, scale);
++}
++extern "C" __global__ void __launch_bounds__(glm_msa::NT, 2)
++    tf_glm_msa_w576_dense_q5(const __nv_bfloat16* __restrict__ qa, const unsigned char* __restrict__ codes,
++                             const unsigned char* __restrict__ scales, const int* __restrict__ pos,
++                             __nv_bfloat16* __restrict__ out, int H, float scale) {
++    glm_msa::run<true>(qa, glm_msa::Cache5{codes, scales}, nullptr, pos, out, H, 0, scale);
++}
++
+ // glm_moe_dsa's split [q_a | kv_a] in a decode window: every rank's columns gathered as [world][rows][cw] slots, rank
+ // q's slot holding [rows][n_q] (n_q = min(cw, total - q cw): its columns q cw ..), back into dst [rows][total] (rows
+ // dst_stride apart). Block a row, 256 threads, 16-byte pieces where they fall (column runs of 8).
+diff --git a/zig/src/families/glm/cuda_disk_image.zig b/zig/src/families/glm/cuda_disk_image.zig
+index 71febbf08..e90059e2f 100644
+--- a/zig/src/families/glm/cuda_disk_image.zig
++++ b/zig/src/families/glm/cuda_disk_image.zig
+@@ -25,18 +25,28 @@ pub const Words = struct {
+     const format: u64 = 1;
+     const sharded: u64 = 3; // | home << 8 | kv_parts << 16
+     pub const kv_parts: u64 = 2; // a sharded pool's parts (TP=2 alone)
++    /// The rows' format in bits 32..39 of the format word: 0 every format before TF_GLM_KV5 (their images unchanged),
++    /// q5 the dsa's 5-bit rows (latent.kv5), so neither is ever read as the other.
++    pub const q5: u64 = 5;
++
++    /// The format word's row tag for this process (latent.kv5).
++    pub fn rowsTag() u64 {
++        return if (latent_mod.kv5()) q5 << 32 else 0;
++    }
+ 
+     pub fn encode(w: Words) [count]u64 {
+         const f = if (w.home) |h| if (mut(.words_no_home)) format else sharded | @as(u64, h) << 8 | kv_parts << 16 else format;
+-        return .{ f, w.at, w.mtp_len, w.base, w.mtp_base, w.cur };
++        return .{ f | rowsTag(), w.at, w.mtp_len, w.base, w.mtp_base, w.cur };
+     }
+ 
+-    /// Words read back: refused unless the format is one of these and the state stands at `at`; a sharded state's
+-    /// home within its parts, and those parts the two of TP=2.
++    /// Words read back: refused unless the format is one of these, its row tag this process's (rowsTag) and the state
++    /// stands at `at`; a sharded state's home within its parts, and those parts the two of TP=2.
+     pub fn decode(x: [count]u64, at: u32) !Words {
+-        const home: ?u8 = switch (x[0] & 0xff) {
+-            format => if (x[0] == format) null else return error.DiskWords,
+-            sharded => if (x[0] >> 24 == 0 and (x[0] >> 16 & 0xff) == kv_parts and (x[0] >> 8 & 0xff) < kv_parts) @intCast(x[0] >> 8 & 0xff) else return error.DiskWords,
++        if ((x[0] & (0xff << 32)) != rowsTag()) return error.DiskWords; // a refused file (rows_read.refused), not a fault
++        const f = x[0] & ~@as(u64, 0xff << 32);
++        const home: ?u8 = switch (f & 0xff) {
++            format => if (f == format) null else return error.DiskWords,
++            sharded => if (f >> 24 == 0 and (f >> 16 & 0xff) == kv_parts and (f >> 8 & 0xff) < kv_parts) @intCast(f >> 8 & 0xff) else return error.DiskWords,
+             else => return error.DiskWords,
+         };
+         if (x[1] != at) return error.DiskWords;
+@@ -58,7 +68,7 @@ pub const Shape = struct {
+     layers: u32, // DSA layers, whose rows are shared by position
+     latent: u32, // a latent row's bytes
+     scales: bool, // 8-bit latent rows: their FP32 scales follow the codes
+-    scale_row: u32 = 4, // a row's scale bytes: 4 (E4M3), 8 on the dsa's int8 rows (TF_GLM_KV8_INT8=1, latent.scaleBytes)
++    scale_row: u32 = 4, // a row's scale bytes: 4 (E4M3), 8 on the dsa's int8 rows (TF_GLM_KV8_INT8=1), 36 on its 5-bit rows (TF_GLM_KV5, latent.scaleBytes)
+     ring_rows: u32,
+     ring_row: u32,
+     pk_rows: u32,
+@@ -80,7 +90,7 @@ pub const Shape = struct {
+             .prefix = first - base,
+             .tail = end - st.mtp_pos_dev,
+             .layers = @intCast(st.caches.len),
+-            .latent = if (fp8) c.kv_lora + c.rope else (c.kv_lora + c.rope) * 2, // glm_moe_dsa's BF16 rows carry the rope plane
++            .latent = if (fp8) @intCast(latent_mod.codeBytes(c.kv_lora + c.rope)) else (c.kv_lora + c.rope) * 2, // glm_moe_dsa's BF16 rows carry the rope plane
+             .scales = fp8,
+             .scale_row = @intCast(latent_mod.scaleBytes(c.kv_lora + c.rope)),
+             .ring_rows = @intCast(st.ring_rows),
+diff --git a/zig/src/families/glm/cuda_dsa_block.zig b/zig/src/families/glm/cuda_dsa_block.zig
+index aeb2b86e8..0d3d7a7f3 100644
+--- a/zig/src/families/glm/cuda_dsa_block.zig
++++ b/zig/src/families/glm/cuda_dsa_block.zig
+@@ -177,6 +177,8 @@ pub fn prepareRows(set: glue.Set, stream: cuda.Stream, l: Layer, s: Scratch, x:
+     if (!two_kw and has_ix) try projection.matmul(set, stream, ix.kw, x, x_stride, s.ikr, s.mm_part, rows, kw_n, l.dims, false);
+     if (ix.gate != 0) try glue.router(set, stream, x, x_stride, ix.gate, s.igr, s.router_part, rows, l.dims, ix.d);
+     try latent.absorbQ(set, stream, s.q, l.wk, s.qa, rows, l.heads, l.qk - l.rope, l.qk, l.lw, l.rowW());
++    // TF_GLM_KV5: each head's absorbed 512 into the rows' rotated domain (the roped 64 qa_rope writes later stay as they are)
++    if (l.rope != 0 and latent.kv5()) try latent.rotate(set, stream, s.qa, l.rowW(), rows * l.heads);
+     if (qi and !two_qb and has_ix) {
+         const qr = qi_rows orelse [2]usize{ 0, rows };
+         if (qr[1] > qr[0]) try projection.matmul(set, stream, ix.qb, s.qr + qr[0] * l.q_lora * 2, l.q_lora, s.qi + qr[0] * ix.heads * ix.d * 2, s.mm_part, qr[1] - qr[0], ix.heads * ix.d, l.q_lora, false);
+@@ -325,6 +327,7 @@ pub fn attendNoLatent(k: Kernels, stream: cuda.Stream, l: Layer, c: Caches, s: S
+ /// and position slot; the same launches `attend` makes for those rows. Owner-computed attention (cuda_kv_shard_attn)
+ /// runs it for the other rank's heads, with that rank's queries.
+ pub fn attendOnly(k: Kernels, stream: cuda.Stream, l: Layer, c: Caches, s: Scratch, rows: usize, pos: u64, host_pos: usize, nch: usize, part_rows: usize, qa: u64, ol: u64, tokens: u64, counts: u64) !void {
++    if (latent.kv5()) return error.Kv5KvShard; // another rank's queries and outputs: TF_GLM_KV_SHARD is refused with TF_GLM_KV5
+     var v = s;
+     v.qa = qa;
+     v.ol = ol;
+@@ -378,7 +381,8 @@ fn msaSparse(set: glue.Set, stream: cuda.Stream, l: Layer, c: Caches, v: Scratch
+     a.add(c.lc);
+     if (c.ls != 0) a.add(c.ls); // KV=fp8: tf_glm_msa_w576_fp8 takes the codes' row scales after them
+     inline for (.{ v.tokens, v.counts, v.ol, @as(c_int, @intCast(l.heads)), @as(c_int, sparse.dsa_width), scale }) |x| a.add(x);
+-    try cuda.launch.launch(if (c.ls != 0) (if (latent.int8()) (if (policy.on(set.policy, .msa_f3)) set.glue.msa_w576_i8_f3 else set.glue.msa_w576_i8) else set.glue.msa_w576_fp8) else set.glue.msa_w576, .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = 128 }, .shared = msa_smem }, stream, &a);
++    // TF_GLM_KV5: no f3 variant (its bf16 pairs are exact on power-of-two scales only)
++    try cuda.launch.launch(if (c.ls != 0) (if (latent.kv5()) set.glue.msa_w576_q5 else if (latent.int8()) (if (policy.on(set.policy, .msa_f3)) set.glue.msa_w576_i8_f3 else set.glue.msa_w576_i8) else set.glue.msa_w576_fp8) else set.glue.msa_w576, .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = 128 }, .shared = msa_smem }, stream, &a);
+ }
+ 
+ /// The first `n` prompt rows' dense attention: row r at position pos + r over keys 0 .. pos + r.
+@@ -389,7 +393,7 @@ fn msaDense(set: glue.Set, stream: cuda.Stream, l: Layer, c: Caches, v: Scratch,
+     a.add(c.lc);
+     if (c.ls != 0) a.add(c.ls);
+     inline for (.{ pos, v.ol, @as(c_int, @intCast(l.heads)), scale }) |x| a.add(x);
+-    try cuda.launch.launch(if (c.ls != 0) (if (latent.int8()) (if (policy.on(set.policy, .msa_f3)) set.glue.msa_w576_dense_i8_f3 else set.glue.msa_w576_dense_i8) else set.glue.msa_w576_dense_fp8) else set.glue.msa_w576_dense, .{ .grid = .{ .x = @intCast(n) }, .block = .{ .x = 128 }, .shared = msa_smem }, stream, &a);
++    try cuda.launch.launch(if (c.ls != 0) (if (latent.kv5()) set.glue.msa_w576_dense_q5 else if (latent.int8()) (if (policy.on(set.policy, .msa_f3)) set.glue.msa_w576_dense_i8_f3 else set.glue.msa_w576_dense_i8) else set.glue.msa_w576_dense_fp8) else set.glue.msa_w576_dense, .{ .grid = .{ .x = @intCast(n) }, .block = .{ .x = 128 }, .shared = msa_smem }, stream, &a);
+ }
+ 
+ fn attnScale(l: Layer) f32 {
+diff --git a/zig/src/families/glm/cuda_glue.zig b/zig/src/families/glm/cuda_glue.zig
+index 11c555608..069e8d52a 100644
+--- a/zig/src/families/glm/cuda_glue.zig
++++ b/zig/src/families/glm/cuda_glue.zig
+@@ -127,6 +127,11 @@ pub const Kernels = struct {
+     chunks_16_w576_i8_skip: cuda.Function, // policy bit 26 (U5x): the dense chunks without their keyless tiles
+     chunks_16_w576_s4_i8: cuda.Function,
+     chunks_16_fused_w576_i8: cuda.Function,
++    lat_write_q5_w576: cuda.Function, // TF_GLM_KV5: the dsa's 420-byte rows (5-bit Hadamard latent, FP16 scales a 32, int8 rope)
++    chunks_16_w576_q5: cuda.Function, // and the chunk kernels over them (dense / sparse, the 128-key split, fused)
++    chunks_16_w576_s4_q5: cuda.Function,
++    chunks_16_fused_w576_q5: cuda.Function,
++    fwht_512: cuda.Function, // TF_GLM_KV5: the queries into the rows' rotated domain and the context back (H in place)
+     dsa_counts: cuda.Function, // policy bit 15 (neon #12): a split selection's counts from the position (glm_glue_index.cuh)
+     dec_split_qk: cuda.Function, // policy bit 31 (neon #3): a dense decode window's tiles' scores (glm_dec_split.cuh)
+     dec_split_pv: cuda.Function, // and their P.V a 64-column block at a time, the chunk kernel's walk
+@@ -144,6 +149,8 @@ pub const Kernels = struct {
+     msa_w576_dense_i8: cuda.Function,
+     msa_w576_i8_f3: cuda.Function, // policy bit 13 (neon #9): the int8 pair, bf16-pair dequant, three CTAs an SM
+     msa_w576_dense_i8_f3: cuda.Function,
++    msa_w576_q5: cuda.Function, // TF_GLM_KV5: the msa pair over the 5-bit rows
++    msa_w576_dense_q5: cuda.Function,
+ 
+     /// tf_glm_dsa_scores_r8's dynamic shared memory: 8 rows x 32 heads x 128 queries, 4 warps x 2 x 16 keys x 128.
+     pub const dsa_scores_r8_smem: u32 = 8 * 32 * 128 * 2 + 4 * 2 * 16 * 128 * 2;
+@@ -182,6 +189,9 @@ pub const Kernels = struct {
+         try k.chunks_16_w576_i8_skip.allowDynamicShared(chunksSmemW(16, dsa_row));
+         try k.chunks_16_w576_s4_i8.allowDynamicShared(chunksSmemW(16, dsa_row));
+         try k.chunks_16_fused_w576_i8.allowDynamicShared(chunksSmemW(16, dsa_row));
++        try k.chunks_16_w576_q5.allowDynamicShared(chunksSmemW(16, dsa_row));
++        try k.chunks_16_w576_s4_q5.allowDynamicShared(chunksSmemW(16, dsa_row));
++        try k.chunks_16_fused_w576_q5.allowDynamicShared(chunksSmemW(16, dsa_row));
+         try k.latent_mma_kn.allowDynamicShared(latent_mma_smem[0]);
+         try k.latent_mma_kn_hs.allowDynamicShared(latent_mma_smem[0]);
+         try k.dsa_scores_r8.allowDynamicShared(dsa_scores_r8_smem);
+diff --git a/zig/src/families/glm/cuda_kv8_ref.zig b/zig/src/families/glm/cuda_kv8_ref.zig
+index c65f5c98a..b13f7ba08 100644
+--- a/zig/src/families/glm/cuda_kv8_ref.zig
++++ b/zig/src/families/glm/cuda_kv8_ref.zig
+@@ -104,3 +104,155 @@ test "GLM FP8 KV: DSA power-of-two row scales code the row's max within (128, 25
+     try std.testing.expectEqual(@as(f32, 1.0), pow2Scale(256).scale);
+     try std.testing.expectEqual(@as(f32, 2.0), pow2Scale(256.5).scale);
+ }
++
++/// TF_GLM_KV5's row (tf_glm_lat_write_q5_w576, cuda_latent.q5): codes `q5_code_row` bytes, the 512 latent values'
++/// 5-bit codes as one little-endian bitstream (code k at bits 5k .. 5k + 4, two's complement) then the 64 rope int8
++/// codes; scales `q5_scale_row` bytes, 16 FP16 then the rope plane's FP32.
++pub const q5_latent_bytes = 320;
++pub const q5_code_row = 384;
++pub const q5_scale_row = 36;
++/// 1 / sqrt(512) as the kernels' literal rounds to fp32.
++pub const q5_hs: f32 = 0.044194173824159216;
++
++/// The 512-point Sylvester Hadamard (unscaled) as the kernels' shared-memory butterflies: fp32, one rounding a step.
++pub fn fwht512(v: *[512]f32) void {
++    var h: usize = 1;
++    while (h < 512) : (h <<= 1) {
++        var t: [512]f32 = undefined;
++        for (0..512) |d| t[d] = if (d & h != 0) v[d ^ h] - v[d] else v[d] + v[d ^ h];
++        v.* = t;
++    }
++}
++
++/// rintf for |x| < 2^22: round half to even (the writer's codes; IEEE fp32, no reassociation).
++fn rint(x: f32) f32 {
++    const big: f32 = 0x1.8p23;
++    return (x + big) - big;
++}
++
++/// 512 codes in -16..15 into the 320-byte bitstream.
++pub fn packQ5Bits(q: *const [512]i8, out: *[q5_latent_bytes]u8) void {
++    for (0..64) |u| {
++        var w: u64 = 0;
++        for (0..8) |j| w |= @as(u64, @as(u5, @bitCast(@as(i5, @intCast(q[8 * u + j]))))) << @intCast(5 * j);
++        for (0..5) |i| out[5 * u + i] = @truncate(w >> @intCast(8 * i));
++    }
++}
++
++/// The bitstream's 512 codes.
++pub fn unpackQ5Bits(lat: *const [q5_latent_bytes]u8, q: *[512]i8) void {
++    for (0..64) |u| {
++        var w: u64 = 0;
++        for (0..5) |i| w |= @as(u64, lat[5 * u + i]) << @intCast(8 * i);
++        for (0..8) |j| q[8 * u + j] = @as(i5, @bitCast(@as(u5, @truncate(w >> @intCast(5 * j)))));
++    }
++}
++
++/// A bf16 dsa row (576 values) as the 5-bit writer stores it: the latent through H / sqrt(512), each 32 values'
++/// FP16 scale amax / 15 and codes rint(t / scale) within +-15 (0 where the scale is 0); the rope plane the int8 row's.
++pub fn packQ5(row: *const [576]u16, codes: *[q5_code_row]u8, scales: *[q5_scale_row]u8) void {
++    var v: [512]f32 = undefined;
++    for (0..512) |d| v[d] = bf(row[d]);
++    fwht512(&v);
++    var q: [512]i8 = undefined;
++    for (0..16) |g| {
++        var amax: f32 = 0;
++        for (v[32 * g ..][0..32]) |x| amax = @max(amax, @abs(x));
++        const h: f16 = @floatCast((amax * q5_hs) / 15.0);
++        const sc: f32 = h;
++        std.mem.writeInt(u16, scales[2 * g ..][0..2], @bitCast(h), .little);
++        for (0..32) |i| {
++            const t = v[32 * g + i] * q5_hs;
++            q[32 * g + i] = if (sc > 0) @intFromFloat(std.math.clamp(rint(t / sc), -15.0, 15.0)) else 0;
++        }
++    }
++    packQ5Bits(&q, codes[0..q5_latent_bytes]);
++    var amax: f32 = 0;
++    for (row[512..]) |x| amax = @max(amax, @abs(bf(x)));
++    const bits: u32 = @bitCast(amax / 127.0);
++    var e: i32 = @intCast((bits >> 23) & 0xff);
++    if (bits & 0x7fffff != 0) e += 1;
++    e = std.math.clamp(e, 1, 254);
++    const s: f32 = @bitCast(@as(u32, @intCast(e)) << 23);
++    const inv: f32 = @bitCast(@as(u32, @intCast(254 - e)) << 23);
++    for (row[512..], codes[q5_latent_bytes..]) |x, *c| c.* = @bitCast(@as(i8, @intFromFloat(std.math.clamp(rint(bf(x) * inv), -127.0, 127.0))));
++    std.mem.writeInt(u32, scales[32..36], @bitCast(s), .little);
++}
++
++/// The readers' fp32 values of a 5-bit row: code times its scale, the latent in the rotated domain.
++pub fn unpackQ5(codes: *const [q5_code_row]u8, scales: *const [q5_scale_row]u8, out: *[576]f32) void {
++    var q: [512]i8 = undefined;
++    unpackQ5Bits(codes[0..q5_latent_bytes], &q);
++    for (0..512) |d| {
++        const h: f16 = @bitCast(std.mem.readInt(u16, scales[2 * (d / 32) ..][0..2], .little));
++        out[d] = @as(f32, @floatFromInt(q[d])) * @as(f32, h);
++    }
++    const s: f32 = @bitCast(std.mem.readInt(u32, scales[32..36], .little));
++    for (codes[q5_latent_bytes..], out[512..]) |c, *o| o.* = @as(f32, @floatFromInt(@as(i8, @bitCast(c)))) * s;
++}
++
++test "GLM FP8 KV: q5 bitstream round-trips every code, zero bytes are code 0" {
++    var prng = std.Random.DefaultPrng.init(0x0246);
++    const rnd = prng.random();
++    var q: [512]i8 = undefined;
++    var back: [512]i8 = undefined;
++    var lat: [q5_latent_bytes]u8 = undefined;
++    for (0..200) |_| {
++        for (&q) |*c| c.* = rnd.intRangeAtMost(i8, -16, 15);
++        packQ5Bits(&q, &lat);
++        unpackQ5Bits(&lat, &back);
++        try std.testing.expectEqualSlices(i8, &q, &back);
++    }
++    // code k at bits 5k .. 5k + 4: code 1 = -1 (all ones) sets bits 5 .. 9 alone
++    @memset(&q, 0);
++    q[1] = -1;
++    packQ5Bits(&q, &lat);
++    try std.testing.expectEqual(@as(u8, 0xe0), lat[0]);
++    try std.testing.expectEqual(@as(u8, 0x03), lat[1]);
++    for (lat[2..]) |b| try std.testing.expectEqual(@as(u8, 0), b);
++    @memset(&lat, 0);
++    unpackQ5Bits(&lat, &back);
++    for (back) |c| try std.testing.expectEqual(@as(i8, 0), c);
++}
++
++test "GLM FP8 KV: q5 rows hold each rotated value within half its group's step, H back within the row's error" {
++    var prng = std.Random.DefaultPrng.init(0x5320);
++    const rnd = prng.random();
++    var row: [576]u16 = undefined;
++    var codes: [q5_code_row]u8 = undefined;
++    var scales: [q5_scale_row]u8 = undefined;
++    var vals: [576]f32 = undefined;
++    var err: f64 = 0;
++    var sig: f64 = 0;
++    for (0..64) |it| {
++        for (&row, 0..) |*x, d| {
++            const gain: f32 = if (d >= 512) 3.0 else if (d % 97 == it % 97) 8.0 else 1.0;
++            x.* = bfBits((rnd.float(f32) * 2 - 1) * gain);
++        }
++        packQ5(&row, &codes, &scales);
++        unpackQ5(&codes, &scales, &vals);
++        var y: [512]f32 = undefined;
++        for (0..512) |d| y[d] = bf(row[d]);
++        fwht512(&y);
++        for (0..512) |d| {
++            const h: f16 = @bitCast(std.mem.readInt(u16, scales[2 * (d / 32) ..][0..2], .little));
++            try std.testing.expect(@abs(vals[d] - y[d] * q5_hs) <= @as(f32, h) * 0.5 + 1e-6);
++        }
++        var back: [512]f32 = vals[0..512].*;
++        fwht512(&back);
++        for (0..512) |d| {
++            const x: f64 = bf(row[d]);
++            const b: f64 = back[d] * q5_hs;
++            err += (b - x) * (b - x);
++            sig += x * x;
++        }
++        // the rope plane is the int8 row's: codes times a power of two, exact
++        for (512..576) |d| try std.testing.expect(@abs(vals[d] - bf(row[d])) <= @abs(bf(row[d])) / 64 + 0.05);
++    }
++    // the 5:32 row's ~26 dB (ref_q5.py): relative error well under 10%
++    try std.testing.expect(err / sig < 0.01);
++    @memset(&row, 0);
++    packQ5(&row, &codes, &scales);
++    unpackQ5(&codes, &scales, &vals);
++    for (vals) |v| try std.testing.expectEqual(@as(f32, 0), v);
++}
+diff --git a/zig/src/families/glm/cuda_kv8_snapshot_test.zig b/zig/src/families/glm/cuda_kv8_snapshot_test.zig
+index 37e782b70..14e6bc7b1 100644
+--- a/zig/src/families/glm/cuda_kv8_snapshot_test.zig
++++ b/zig/src/families/glm/cuda_kv8_snapshot_test.zig
+@@ -83,7 +83,7 @@ const Mem = struct {
+     }
+ };
+ 
+-const Codes = enum { int8, e4m3 };
++const Codes = enum { int8, e4m3, q5 };
+ const Kind = enum { dsa, flash };
+ 
+ /// Where cache `x`'s row `r` codes and scales live: in the arena, or through the paged sequence's table.
+@@ -138,8 +138,10 @@ fn check(st: *const state.State, caches: anytype, at: usize, lw: usize, sb: usiz
+ 
+ fn run(kind: Kind, codes: Codes, paged: bool) !Result {
+     const gpa = t.allocator;
+-    if (codes == .int8) _ = setenv("TF_GLM_KV8_INT8", "1", 1) else _ = unsetenv("TF_GLM_KV8_INT8");
++    if (codes != .e4m3) _ = setenv("TF_GLM_KV8_INT8", "1", 1) else _ = unsetenv("TF_GLM_KV8_INT8");
+     defer _ = unsetenv("TF_GLM_KV8_INT8");
++    if (codes == .q5) _ = setenv("TF_GLM_KV5", "1", 1) else _ = unsetenv("TF_GLM_KV5");
++    defer _ = unsetenv("TF_GLM_KV5");
+     var d = Mem.driver();
+     var w: weights.Weights = undefined;
+     w.config = .{};
+@@ -157,11 +159,17 @@ fn run(kind: Kind, codes: Codes, paged: bool) !Result {
+     }
+     w.share = try shard.Share.of(&w.config, 0, 2);
+     const c = &w.config;
+-    const lw: usize = c.kv_lora + c.rope;
+-    // the scale bytes a row as the write kernels lay them out (tf_glm_lat_write_i8_w576: scales[2*at], scales[2*at+1];
+-    // tf_glm_lat_write_fp8*: scales[at]), not as the code under test sizes them
+-    const sb: usize = if (codes == .int8 and kind == .dsa) 8 else 4;
+-    try t.expectEqual(4096 * (lw + sb), try latent.cacheBytes(4096, lw, true)); // the arena holds every row's
++    const row: usize = c.kv_lora + c.rope;
++    // the code and scale bytes a row as the write kernels lay them out (tf_glm_lat_write_i8_w576: scales[2*at],
++    // scales[2*at+1]; tf_glm_lat_write_fp8*: scales[at]; tf_glm_lat_write_q5_w576: 384 code and 36 scale bytes a row),
++    // not as the code under test sizes them
++    const lw: usize = if (codes == .q5 and kind == .dsa) 384 else row;
++    const sb: usize = if (kind != .dsa) 4 else switch (codes) {
++        .int8 => 8,
++        .q5 => 36,
++        .e4m3 => 4,
++    };
++    try t.expectEqual(4096 * (lw + sb), try latent.cacheBytes(4096, row, true)); // the arena holds every row's
+     const capacity: usize = 4096;
+     const at: usize = 1536; // the kept prefix (>= 1000 rows); rows on both sides of at / 2 are checked
+     var pool_mem: ?u64 = null;
+@@ -214,6 +222,10 @@ test "GLM FP8 KV: snapshot poison-restore, dsa int8 codes in the arena keep both
+     try expectClean(try run(.dsa, .int8, false));
+ }
+ 
++test "GLM FP8 KV: snapshot poison-restore, dsa q5 rows (TF_GLM_KV5) in the arena keep all 384 code and 36 scale bytes" {
++    try expectClean(try run(.dsa, .q5, false));
++}
++
+ test "GLM FP8 KV: snapshot poison-restore, dsa E4M3 codes in the arena" {
+     try expectClean(try run(.dsa, .e4m3, false));
+ }
+@@ -368,3 +380,92 @@ test "GLM FP8 KV: a split prefix keeps ceil(at / W) rows a cache, about a W-th o
+     try t.expectEqual(@as(usize, 385), state.latHeld(1537));
+     try t.expectEqual(@as(usize, 1537), state.ikHeld(1537)); // index keys stay whole without TF_GLM_KV_SPLIT=2
+ }
++
++// ---- TF_GLM_KV5: the dsa's 5-bit rows in the state, its snapshot plan and its disk image ----
++
++/// A dsa model of three MLA layers (cuda_kv8_snapshot_test's `run`).
++fn dsaWeights(w: *weights.Weights, layers: *[3]weights.Layer) !void {
++    w.config = .{};
++    w.config.dsa = true;
++    w.config.rope = 64;
++    for (layers) |*l| l.mixer = .{ .mla = undefined };
++    w.layers = layers;
++    w.share = try shard.Share.of(&w.config, 0, 2);
++}
++
++test "GLM FP8 KV: a q5 dsa state's scales start 384 bytes a row after its codes; Flash and paged q5 states refuse" {
++    _ = setenv("TF_GLM_KV8_INT8", "1", 1);
++    defer _ = unsetenv("TF_GLM_KV8_INT8");
++    _ = setenv("TF_GLM_KV5", "1", 1);
++    defer _ = unsetenv("TF_GLM_KV5");
++    var d = Mem.driver();
++    var w: weights.Weights = undefined;
++    var layers: [3]weights.Layer = undefined;
++    try dsaWeights(&w, &layers);
++    const capacity: usize = 4096;
++    const rows = state.latRows(capacity);
++    var q5 = try state.State.initHead(t.allocator, &d, &w, capacity, true, true);
++    defer q5.deinit();
++    for (q5.caches) |x| try t.expectEqual(x.lc + rows * 384, x.ls);
++    try t.expectEqual(q5.mtp_caches.lc + rows * 384, q5.mtp_caches.ls);
++    _ = unsetenv("TF_GLM_KV5");
++    var int8_st = try state.State.initHead(t.allocator, &d, &w, capacity, true, true);
++    defer int8_st.deinit();
++    for (int8_st.caches) |x| try t.expectEqual(x.lc + rows * 576, x.ls);
++    // three layers and the head, 584 - 420 bytes a row each
++    try t.expectEqual((q5.caches.len + 1) * rows * (584 - 420), int8_st.arena.buf.len - q5.arena.buf.len);
++    _ = setenv("TF_GLM_KV5", "1", 1);
++    var fw: weights.Weights = undefined;
++    var flayers: [2]weights.Layer = undefined;
++    fw.config = .{};
++    flayers[0].mixer = .{ .kda = undefined };
++    flayers[1].mixer = .{ .mla = undefined };
++    fw.layers = &flayers;
++    fw.share = try shard.Share.of(&fw.config, 0, 2);
++    try t.expectError(error.Kv5Layout, state.State.initFormat(t.allocator, &d, &fw, capacity, true));
++    const pb = state.pageBytesOf(&w, true, true);
++    var m: u64 = undefined;
++    if (Mem.alloc(&m, (capacity / state.page_rows) * pb) != 0) return error.OutOfMemory;
++    defer std.c.free(@ptrFromInt(m));
++    try t.expectError(error.Kv5Layout, state.State.initPagedFormat(t.allocator, &d, &w, capacity, .{ .kv = m, .pages = capacity / state.page_rows, .page_bytes = pb }, true, true));
++}
++
++test "GLM FP8 KV: a q5 state's disk image counts 384 code and 36 scale bytes a row as its plan does, and its format word is tagged" {
++    const image = @import("cuda_disk_image.zig");
++    _ = setenv("TF_GLM_KV8_INT8", "1", 1);
++    defer _ = unsetenv("TF_GLM_KV8_INT8");
++    defer _ = unsetenv("TF_GLM_KV5");
++    var d = Mem.driver();
++    var w: weights.Weights = undefined;
++    var layers: [3]weights.Layer = undefined;
++    try dsaWeights(&w, &layers);
++    const capacity: usize = 4096;
++    var bytes: [2][2]u64 = undefined; // [int8, q5][at 2048, 4096]
++    for ([_]bool{ false, true }, 0..) |q5, k| {
++        if (q5) _ = setenv("TF_GLM_KV5", "1", 1) else _ = unsetenv("TF_GLM_KV5");
++        var st = try state.State.initHead(t.allocator, &d, &w, capacity, true, false);
++        defer st.deinit();
++        const sh = try image.Shape.of(&st, &w.config, capacity, false);
++        try t.expectEqual(@as(u32, if (q5) 384 else 576), sh.latent);
++        try t.expectEqual(@as(u32, if (q5) 36 else 8), sh.scale_row);
++        for ([_]u32{ 2048, 4096 }, 0..) |at, q| {
++            const plan = try layout.Plan.init(&st, &w.config, at, null);
++            try t.expectEqual(@as(u64, plan.len), image.leaseBytes(sh, at, 0));
++            bytes[k][q] = plan.len;
++        }
++    }
++    for ([_]u64{ 2048, 4096 }, 0..) |at, q| try t.expectEqual(3 * at * (584 - 420), bytes[0][q] - bytes[1][q]);
++    // the format word: a q5 image is never read as an int8 one, nor an int8 (or older) one as q5
++    const words = image.Words{ .at = 2048, .mtp_len = 0, .base = 0, .mtp_base = 0, .cur = 0 };
++    _ = setenv("TF_GLM_KV5", "1", 1);
++    const tagged = words.encode();
++    try t.expectEqual(@as(u64, 1 | 5 << 32), tagged[0]);
++    _ = try image.Words.decode(tagged, 2048);
++    _ = unsetenv("TF_GLM_KV5");
++    const plain = words.encode();
++    try t.expectEqual(@as(u64, 1), plain[0]);
++    _ = try image.Words.decode(plain, 2048);
++    try t.expectError(error.DiskWords, image.Words.decode(tagged, 2048));
++    _ = setenv("TF_GLM_KV5", "1", 1);
++    try t.expectError(error.DiskWords, image.Words.decode(plain, 2048));
++}
+diff --git a/zig/src/families/glm/cuda_kv8_test.zig b/zig/src/families/glm/cuda_kv8_test.zig
+index 70c497ebe..e4392a0f9 100644
+--- a/zig/src/families/glm/cuda_kv8_test.zig
++++ b/zig/src/families/glm/cuda_kv8_test.zig
+@@ -177,7 +177,7 @@ test "GLM FP8 KV: the dsa's 576-wide rows take the w576 E4M3 writer and readers,
+ /// each (a 4-byte argument is the low half); kernels are handles 16 + their Kernels field index (`recording`).
+ const Rec = struct {
+     var n: usize = 0;
+-    var arity: [128]u8 = @splat(0);
++    var arity: [256]u8 = @splat(0); // handles 16 + a Kernels field's index (over 128 fields since TF_GLM_KV5)
+     var ids: [16]usize = undefined;
+     var grid: [16][3]u32 = undefined;
+     var blocks: [16]u32 = undefined;
+@@ -351,7 +351,7 @@ test "GLM FP8 KV: the glue resolves the paged symbols and opts their chunks into
+     const glue = @import("cuda_glue.zig");
+     const Res = struct {
+         // room for every glue kernel and opt-in (the integrated stack: 66 kernels, 17 opt-ins)
+-        var names: [128][]const u8 = undefined;
++        var names: [256][]const u8 = undefined;
+         var n: usize = 0;
+         var set_on: [64]usize = undefined;
+         var set_bytes: [64]c_int = undefined;
+@@ -489,3 +489,138 @@ test "GLM FP8 KV: canonical per-rank state bytes at configured long windows are
+         std.debug.print("GLM_KV_BYTES context={d} capacity={d} main_layers={d} bf16={d} fp8={d}\n", .{ context, capacity, mla, bf.arena.buf.len, fp.arena.buf.len });
+     }
+ }
++
++// ---- TF_GLM_KV5: the dsa's 5-bit rows ----
++
++extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
++extern "c" fn unsetenv(name: [*:0]const u8) c_int;
++
++fn kv5On() void {
++    _ = setenv("TF_GLM_KV8_INT8", "1", 1);
++    _ = setenv("TF_GLM_KV5", "1", 1);
++}
++fn kv5Off() void {
++    _ = unsetenv("TF_GLM_KV8_INT8");
++    _ = unsetenv("TF_GLM_KV5");
++}
++
++test "GLM FP8 KV: q5 rows (TF_GLM_KV5) are 384 code bytes and 36 scale bytes from one definition, the dsa's alone" {
++    const glue = @import("cuda_glue.zig");
++    const latent = @import("cuda_latent.zig");
++    const ref = @import("cuda_kv8_ref.zig");
++    kv5On();
++    defer kv5Off();
++    const w = glue.dsa_row;
++    try t.expectEqual(@as(usize, 384), latent.codeBytes(w));
++    try t.expectEqual(@as(usize, 36), latent.scaleBytes(w));
++    try t.expectEqual(@as(usize, 420), try latent.cacheBytes(1, w, true));
++    try t.expectEqual(@as(usize, 6000 * 420), try latent.cacheBytes(6000, w, true));
++    try t.expectEqual(@as(usize, 512), latent.codeBytes(512)); // Flash's rows stay E4M3
++    try t.expectEqual(@as(usize, 512 + 4), try latent.cacheBytes(1, 512, true));
++    try t.expectEqual(@as(usize, 2 * w), try latent.cacheBytes(1, w, false)); // BF16 rows untouched
++    try t.expectEqual(@as(usize, ref.q5_code_row), latent.q5.code_row); // the CPU reference's layout is the engine's
++    try t.expectEqual(@as(usize, ref.q5_scale_row), latent.q5.scale_row);
++    try t.expectEqual(@as(usize, ref.q5_latent_bytes), latent.q5.latent_bytes);
++    // GLM-5.3 a rank and token: 78 dsa rows and the 21 indexed layers' 256-byte index keys
++    try t.expectEqual(@as(usize, 38_136), 78 * (try latent.cacheBytes(1, w, true)) + 21 * 256);
++    _ = unsetenv("TF_GLM_KV5");
++    try t.expectEqual(@as(usize, 576 + 8), try latent.cacheBytes(1, w, true));
++    try t.expectEqual(@as(usize, 50_928), 78 * (try latent.cacheBytes(1, w, true)) + 21 * 256);
++}
++
++test "GLM FP8 KV: q5 rows take the q5 writer and readers, the rotation around them, and never the pow2-only kernels" {
++    const glue = @import("cuda_glue.zig");
++    const latent = @import("cuda_latent.zig");
++    kv5On();
++    defer kv5Off();
++    var d: cuda.Driver = undefined;
++    var ks: glue.Kernels = undefined;
++    recording(&d, &ks);
++    Rec.arity[kid(ks.lat_write_q5_w576)] = 5;
++    Rec.arity[kid(ks.fwht_512)] = 2;
++    Rec.arity[kid(ks.chunks_16_w576_q5)] = 3;
++    const set: glue.Set = .{ .glue = &ks };
++    const stream: cuda.Stream = .{ .d = &d, .handle = null };
++    const w = glue.dsa_row;
++    try latent.latentWriteFormat(set, stream, 100, w, 200, 400, .{}, 300, 3, w);
++    try t.expectEqual(@as(usize, 1), Rec.n);
++    try t.expectEqual(kid(ks.lat_write_q5_w576), Rec.ids[0]);
++    try t.expectEqualSlices(u64, &.{ 100, w, 200, 400, 300 }, Rec.args[0][0..5]);
++    try t.expectEqual([3]u32{ 3, 1, 1 }, Rec.grid[0]);
++    try t.expectEqual(@as(u32, 576), Rec.blocks[0]);
++    const p: latent.Partials = .{ .po = 1000, .pm = 2000, .pl = 3000, .rows = 16 * 64 };
++    Rec.n = 0;
++    try latent.attentionFormat(set, stream, 100, 200, 400, .{}, 300, p, 500, 600, 3, 16, w, 1, 0.125, 16);
++    try t.expectEqualSlices(usize, &.{ kid(ks.chunks_16_w576_q5), kid(ks.merge) }, Rec.ids[0..2]);
++    try t.expectEqualSlices(u64, &.{ 100, 200, 400 }, Rec.args[0][0..3]);
++    try t.expectEqual(glue.chunksSmemW(16, glue.dsa_row), Rec.shared[0]);
++    Rec.n = 0;
++    try t.expect(try latent.sparseDsaSplit(set, stream, 100, 200, 400, .{}, 500, 600, 2048, p, 700, 3, 16, w, 0.125));
++    try t.expectEqual(kid(ks.chunks_16_w576_s4_q5), Rec.ids[0]);
++    Rec.n = 0;
++    try latent.sparseAttentionFormat(set, stream, 100, 200, 400, .{}, 500, 600, 2048, .{ .po = 1, .pm = 2, .pl = 3, .rows = 4 }, 700, 3, 16, w, 0.125);
++    try t.expectEqual(kid(ks.chunks_16_fused_w576_q5), Rec.ids[0]);
++    // policy bit 31's split tiles rely on power-of-two scales: never taken on 5-bit rows (nothing launched)
++    Rec.n = 0;
++    try t.expect(!try latent.denseSplit(set, stream, 100, 200, 400, 300, p, 500, 600, 3, 16, 1, 0.125, 9000, 1 << 30));
++    try t.expectEqual(@as(usize, 0), Rec.n);
++    // the rotation: 3 rows x 16 heads of absorbed queries (576 apart), then the context before expand_v (512 apart)
++    try latent.rotate(set, stream, 100, w, 48);
++    try latent.expandV(set, stream, 700, 800, 900, 3, 16, 256, 512);
++    try t.expectEqual(@as(usize, 3), Rec.n);
++    try t.expectEqual(kid(ks.fwht_512), Rec.ids[0]);
++    try t.expectEqualSlices(u64, &.{ 100, w }, Rec.args[0][0..2]);
++    try t.expectEqual([3]u32{ 48, 1, 1 }, Rec.grid[0]);
++    try t.expectEqual(@as(u32, 512), Rec.blocks[0]);
++    try t.expectEqual(kid(ks.fwht_512), Rec.ids[1]);
++    try t.expectEqualSlices(u64, &.{ 700, 512 }, Rec.args[1][0..2]);
++    try t.expectEqual([3]u32{ 48, 1, 1 }, Rec.grid[1]);
++    try t.expectEqual(kid(ks.expand_v), Rec.ids[2]);
++    // the emulation writes int8 rows: refused together
++    _ = setenv("TF_GLM_KV_EMUL", "5:32:0", 1);
++    defer _ = unsetenv("TF_GLM_KV_EMUL");
++    try t.expectError(error.Kv5WithKvEmul, latent.latentWriteFormat(set, stream, 100, w, 200, 400, .{}, 300, 3, w));
++    try t.expectEqual(@as(usize, 3), Rec.n);
++}
++
++test "GLM FP8 KV: TF_GLM_KV5 needs the int8 rows, refuses the split, shard and emulated layouts, and every rank agrees" {
++    const ranks = @import("cuda_ranks.zig");
++    const Env = struct {
++        var kv5: ?[]const u8 = null;
++        var int8: ?[]const u8 = null;
++        var split: ?[]const u8 = null;
++        var emul: ?[]const u8 = null;
++        fn get(name: [:0]const u8) ?[]const u8 {
++            if (std.mem.eql(u8, name, "TF_GLM_KV5")) return kv5;
++            if (std.mem.eql(u8, name, "TF_GLM_KV8_INT8")) return int8;
++            if (std.mem.eql(u8, name, "TF_GLM_KV_SPLIT")) return split;
++            if (std.mem.eql(u8, name, "TF_GLM_KV_EMUL")) return emul;
++            return null;
++        }
++    };
++    var problem: []const u8 = "";
++    try t.expect(!(try ranks.Settings.read(&Env.get, &problem)).kv5);
++    Env.kv5 = "1";
++    try t.expectError(error.BadSetting, ranks.Settings.read(&Env.get, &problem));
++    try t.expect(std.mem.indexOf(u8, problem, "TF_GLM_KV8_INT8") != null);
++    Env.int8 = "1";
++    try t.expect((try ranks.Settings.read(&Env.get, &problem)).kv5);
++    Env.split = "1";
++    try t.expectError(error.BadSetting, ranks.Settings.read(&Env.get, &problem));
++    try t.expect(std.mem.indexOf(u8, problem, "TF_GLM_KV_SPLIT") != null);
++    Env.split = null;
++    Env.emul = "5:32:0";
++    try t.expectError(error.BadSetting, ranks.Settings.read(&Env.get, &problem));
++    Env.emul = null;
++    Env.kv5 = "0";
++    try t.expect(!(try ranks.Settings.read(&Env.get, &problem)).kv5);
++    const h: [32]u8 = @splat(0);
++    var all = [_]ranks.Fingerprint{
++        ranks.Fingerprint.of(2, 0, .{ .kv8 = true, .kv5 = true }, 8192, true, h, h, h),
++        ranks.Fingerprint.of(2, 1, .{ .kv8 = true }, 8192, true, h, h, h),
++    };
++    const different = ranks.mismatch(&all) orelse return error.ExpectedKv5Mismatch;
++    try t.expectEqual(ranks.Fingerprint.Field.kv5, different.field);
++    all[1] = ranks.Fingerprint.of(2, 1, .{ .kv8 = true, .kv5 = true }, 8192, true, h, h, h);
++    try t.expect(ranks.mismatch(&all) == null);
++}
+diff --git a/zig/src/families/glm/cuda_kv_split.zig b/zig/src/families/glm/cuda_kv_split.zig
+index d3d3528e5..c118303dc 100644
+--- a/zig/src/families/glm/cuda_kv_split.zig
++++ b/zig/src/families/glm/cuda_kv_split.zig
+@@ -184,6 +184,7 @@ pub const Ctx = struct {
+     fx: struct { unite: cuda.Function, pack: cuda.Function, remap: cuda.Function } = undefined,
+ 
+     pub fn init(d: *const cuda.Driver, ops: cuda.Module, glue_mod: cuda.Module, c: anytype, lib: *const cuda.nccl.Library, comm: cuda.nccl.Comm, rank: usize, world: usize, capacity: usize, index: bool, kv8: bool) !Ctx {
++        if (kv8 and latent.kv5()) return error.Kv5KvSplit; // its gather, pack and own-row movers stride int8 rows
+         const cb: usize = if (kv8) row_w else row_bytes;
+         const sb: usize = if (kv8) (if (latent.int8()) 8 else 4) else 0;
+         const lse = if (std.c.getenv("TF_GLM_KV_SPLIT_DECODE")) |v| std.mem.eql(u8, std.mem.span(v), "lse") else false;
+diff --git a/zig/src/families/glm/cuda_latent.zig b/zig/src/families/glm/cuda_latent.zig
+index 3c625ed95..77479217b 100644
+--- a/zig/src/families/glm/cuda_latent.zig
++++ b/zig/src/families/glm/cuda_latent.zig
+@@ -80,8 +80,10 @@ fn rowBlocks(f: cuda.Function, stream: cuda.Stream, in: u64, w: u64, out: u64, r
+ }
+ 
+ /// latent.expand_v (BF16 kv_b): out [rows][heads][dv] bf16 = o_lat [rows][heads][lw] . wv [heads][dv][lw].
++/// TF_GLM_KV5: `ol` holds the attention's context in the rows' rotated domain; it goes back through H first (rotate).
+ pub fn expandV(set: glue.Set, stream: cuda.Stream, ol: u64, wv: u64, out: u64, rows: usize, heads: usize, dv: usize, lw: usize) !void {
+     if (dv != 256 or lw != 512) return error.LatentShape;
++    if (kv5()) try rotate(set, stream, ol, lw, rows * heads);
+     if (mmaRows(set, rows, .{ ol, wv, out })) return headsMma(set.glue.latent_mma_nk, glue.latent_mma_smem[1], stream, ol, heads * lw, wv, out, heads * dv, rows, heads, dv, lw);
+     try rowBlocks(set.glue.expand_v, stream, ol, wv, out, rows, heads, dv / 16);
+ }
+@@ -133,21 +135,59 @@ test "TF_GLM_KV_EMUL: the kernel's word and the recency tier, and a malformed se
+     for ([_][]const u8{ "4:48:0", "1:32:0", "9:32", "4:32:-1", "4:32:0:7", "four", "4::0" }) |bad| try t.expectError(error.KvEmulSetting, KvEmul.parse(bad));
+ }
+ 
+-/// The bytes of one 8-bit latent row's FP32 scales: two on the dsa's 576-wide int8 rows (TF_GLM_KV8_INT8=1: the 512
+-/// latent values', the 64 rope values', as tf_glm_lat_write_i8_w576 writes them), one on E4M3 rows. Every place that
+-/// sizes, copies or keeps the scale plane takes it from here.
++/// TF_GLM_KV5=1 (with --kv-cache fp8 and TF_GLM_KV8_INT8=1, glm_moe_dsa): the dsa's 8-bit rows become 420-byte rows,
++/// the 512 latent values as signed 5-bit codes in the rotated domain y = H x (H the 512-point Sylvester Hadamard over
++/// sqrt(512)) with one FP16 scale amax / 15 per 32 values, the 64 rope values the int8 row's (tf_glm_lat_write_q5_w576).
++/// The queries go through H once a layer after their absorb and the context back through H before expand_v (rotate).
++pub fn kv5() bool {
++    const v = std.c.getenv("TF_GLM_KV5") orelse return false;
++    return !std.mem.eql(u8, std.mem.span(v), "0");
++}
++
++/// The 5-bit row's two planes (glm_glue_latent.cuh's glm_q5 holds the same numbers): codes `code_row` bytes a row, the
++/// latent bitstream (code k at bits 5k .. 5k + 4, little-endian, two's complement) then the 64 rope int8 codes; scales
++/// `scale_row` bytes a row, the 16 FP16 latent scales then the rope plane's FP32 power-of-two scale at `rope_scale`.
++pub const q5 = struct {
++    pub const latent_bytes = 512 * 5 / 8; // 320
++    pub const code_row = latent_bytes + 64; // 384
++    pub const group = 32; // rotated values a scale
++    pub const rope_scale = 512 / group * 2; // 32: the FP16 scales' bytes, then the rope's FP32
++    pub const scale_row = rope_scale + 4; // 36
++};
++
++/// The bytes of one 8-bit latent row's codes: as wide as the row (E4M3, int8), or the 5-bit row's 384 on the dsa
++/// (TF_GLM_KV5). Every place that sizes, strides or keeps the codes plane takes it from here.
++pub fn codeBytes(lw: usize) usize {
++    return if (lw == glue.dsa_row and kv5()) q5.code_row else lw;
++}
++
++/// The bytes of one 8-bit latent row's scales: two FP32 on the dsa's 576-wide int8 rows (TF_GLM_KV8_INT8=1: the 512
++/// latent values', the 64 rope values', as tf_glm_lat_write_i8_w576 writes them), one on E4M3 rows, 36 on the dsa's
++/// 5-bit rows (q5). Every place that sizes, copies or keeps the scale plane takes it from here.
+ pub fn scaleBytes(lw: usize) usize {
++    if (lw == glue.dsa_row and kv5()) return q5.scale_row;
+     return if (lw == glue.dsa_row and int8()) 8 else 4;
+ }
+ 
+-/// A latent cache holds BF16 rows, or E4M3 rows followed by one FP32 scale per row (512 wide, or the dsa's 576; int8
+-/// dsa rows two scales).
++/// A latent cache holds BF16 rows, or 8-bit rows (codeBytes) followed by their scales (scaleBytes): 512 wide, or the
++/// dsa's 576.
+ pub fn cacheBytes(capacity: usize, lw: usize, kv8: bool) !usize {
+     if (kv8 and lw != 512 and lw != glue.dsa_row) return error.LatentShape;
+-    const row = if (kv8) try std.math.add(usize, lw, scaleBytes(lw)) else try std.math.mul(usize, lw, 2);
++    const row = if (kv8) try std.math.add(usize, codeBytes(lw), scaleBytes(lw)) else try std.math.mul(usize, lw, 2);
+     return std.math.mul(usize, capacity, row);
+ }
+ 
++/// TF_GLM_KV5: `n` vectors' first 512 bf16 values (vectors `stride` values apart) through H / sqrt(512) in place
++/// (tf_glm_fwht_512, the writer's butterflies). H is its own inverse: the absorbed queries go into the rows' rotated
++/// domain (scores q . x = (H q) . (H x)) and the context comes back out of it (sum w x = H sum w (H x)).
++pub fn rotate(set: glue.Set, stream: cuda.Stream, x: u64, stride: usize, n: usize) !void {
++    if (n == 0) return;
++    if (stride < 512) return error.LatentShape;
++    var a: cuda.Args = .{};
++    inline for (.{ x, @as(i64, @intCast(stride)) }) |v| a.add(v);
++    try cuda.launch.launch(set.glue.fwht_512, .{ .grid = .{ .x = @intCast(n) }, .block = .{ .x = 512 } }, stream, &a);
++}
++
+ /// On pages: the stream's table (i32 page ids) and the step from page to page in bytes and latent rows; 0: in order.
+ /// `logical`: the sparse token lists stay positions (an E4M3 cache, whose chunks take each key through `pt`, its codes
+ /// and scales being different units); otherwise tf_glm_dsa_tokens writes each token's BF16 row on the pages.
+@@ -161,6 +201,11 @@ pub fn latentWriteFormat(set: glue.Set, stream: cuda.Stream, lat: u64, lat_strid
+         if (t.pt != 0) return error.LatentShape;
+         var b: cuda.Args = .{};
+         inline for (.{ lat, @as(i64, @intCast(lat_stride)), cache, scales, pos }) |v| b.add(v);
++        if (kv5()) {
++            if (!int8()) return error.Kv5NeedsInt8;
++            if ((try KvEmul.get()) != null) return error.Kv5WithKvEmul;
++            return cuda.launch.launch(set.glue.lat_write_q5_w576, .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = glue.dsa_row } }, stream, &b);
++        }
+         if (try KvEmul.get()) |e| {
+             if (!int8()) return error.KvEmulNeedsInt8;
+             const shape: cuda.launch.Config = .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = glue.dsa_row } };
+@@ -211,7 +256,7 @@ pub fn attentionFormat(set: glue.Set, stream: cuda.Stream, qa: u64, cache: u64,
+ /// tf_glm_dec_split_qk / _pv into p, then the merge: the chunk kernels' bytes (night/neon/gputest t6_dec.out).
+ /// `scratch` (`bytes`): the tiles' scores and maxima, free for the call. False: not taken (nothing launched).
+ pub fn denseSplit(set: glue.Set, stream: cuda.Stream, qa: u64, cache: u64, scales: u64, pos: u64, p: Partials, out: u64, dummy: u64, rows: usize, heads: usize, nch: usize, scale: f32, scratch: u64, bytes: usize) !bool {
+-    if (heads != heads_tile or nch == 0 or nch > 4 or scales == 0 or !int8() or scratch == 0) return false;
++    if (heads != heads_tile or nch == 0 or nch > 4 or scales == 0 or !int8() or kv5() or scratch == 0) return false; // its pow2 bf16 pairs: no 5-bit rows
+     const tiles = nch * rows * 16;
+     const sc_bytes = tiles * heads_tile * 32 * 4;
+     if (sc_bytes + tiles * heads_tile * 4 > bytes) return false;
+@@ -237,7 +282,8 @@ fn chunks(set: glue.Set, stream: cuda.Stream, qa: u64, cache: u64, scales: u64,
+     // a paged sparse list's units are the kernel's: positions for E4M3 (Table.logical), the BF16 rows otherwise
+     if (sparse and t.pt != 0 and t.logical != paged8) return error.TokenUnits;
+     const f = switch (hb) {
+-        heads_tile => if (lw == glue.dsa_row) (if (kv8) (if (int8()) (if (!sparse and @import("policy.zig").on(set.policy, .attn_skip)) set.glue.chunks_16_w576_i8_skip else set.glue.chunks_16_w576_i8) else set.glue.chunks_16_w576_fp8) else set.glue.chunks_16_w576) else if (!kv8) set.glue.chunks_16 else if (paged8) set.glue.chunks_16_fp8_paged else set.glue.chunks_16_fp8,
++        // TF_GLM_KV5: no skip variant (policy bit 26's tiles leave the values as they were: the plain kernel's bytes)
++        heads_tile => if (lw == glue.dsa_row) (if (kv8) (if (kv5()) set.glue.chunks_16_w576_q5 else if (int8()) (if (!sparse and @import("policy.zig").on(set.policy, .attn_skip)) set.glue.chunks_16_w576_i8_skip else set.glue.chunks_16_w576_i8) else set.glue.chunks_16_w576_fp8) else set.glue.chunks_16_w576) else if (!kv8) set.glue.chunks_16 else if (paged8) set.glue.chunks_16_fp8_paged else set.glue.chunks_16_fp8,
+         heads_tile_wide => if (!kv8) set.glue.chunks_32 else if (paged8) set.glue.chunks_32_fp8_paged else set.glue.chunks_32_fp8,
+         else => return error.HeadBlock,
+     };
+@@ -296,7 +342,7 @@ pub fn sparseDsaSplit(set: glue.Set, stream: cuda.Stream, qa: u64, cache: u64, s
+         a.add(t.pt);
+         a.add(@as(i64, @intCast(t.ps)));
+     }
+-    try cuda.launch.launch(if (scales != 0) (if (int8()) set.glue.chunks_16_w576_s4_i8 else set.glue.chunks_16_w576_s4_fp8) else set.glue.chunks_16_w576_s4, .{ .grid = .{ .x = @intCast(rows), .y = cdiv(heads, heads_tile), .z = @intCast(nch) }, .block = .{ .x = chunk_threads }, .shared = glue.chunksSmemW(heads_tile, glue.dsa_row), .pdl = set.pdl_dsa }, stream, &a);
++    try cuda.launch.launch(if (scales != 0) (if (kv5()) set.glue.chunks_16_w576_s4_q5 else if (int8()) set.glue.chunks_16_w576_s4_i8 else set.glue.chunks_16_w576_s4_fp8) else set.glue.chunks_16_w576_s4, .{ .grid = .{ .x = @intCast(rows), .y = cdiv(heads, heads_tile), .z = @intCast(nch) }, .block = .{ .x = chunk_threads }, .shared = glue.chunksSmemW(heads_tile, glue.dsa_row), .pdl = set.pdl_dsa }, stream, &a);
+     try merge(set, stream, p, out, counts, rows, heads, lw, nch, true);
+     return true;
+ }
+@@ -315,7 +361,7 @@ fn fused(set: glue.Set, stream: cuda.Stream, qa: u64, cache: u64, scales: u64, t
+     const paged8 = kv8 and t.pt != 0;
+     if (t.pt != 0 and t.logical != paged8) return error.TokenUnits;
+     const f = switch (hb) {
+-        heads_tile => if (lw == glue.dsa_row) (if (kv8) (if (int8()) set.glue.chunks_16_fused_w576_i8 else set.glue.chunks_16_fused_w576_fp8) else set.glue.chunks_16_fused_w576) else if (!kv8) set.glue.chunks_16_fused else if (paged8) set.glue.chunks_16_fp8_paged_fused else set.glue.chunks_16_fp8_fused,
++        heads_tile => if (lw == glue.dsa_row) (if (kv8) (if (kv5()) set.glue.chunks_16_fused_w576_q5 else if (int8()) set.glue.chunks_16_fused_w576_i8 else set.glue.chunks_16_fused_w576_fp8) else set.glue.chunks_16_fused_w576) else if (!kv8) set.glue.chunks_16_fused else if (paged8) set.glue.chunks_16_fp8_paged_fused else set.glue.chunks_16_fp8_fused,
+         heads_tile_wide => if (!kv8) set.glue.chunks_32_fused else if (paged8) set.glue.chunks_32_fp8_paged_fused else set.glue.chunks_32_fp8_fused,
+         else => return error.HeadBlock,
+     };
+diff --git a/zig/src/families/glm/cuda_native.zig b/zig/src/families/glm/cuda_native.zig
+index 0a7635188..ae315b295 100644
+--- a/zig/src/families/glm/cuda_native.zig
++++ b/zig/src/families/glm/cuda_native.zig
+@@ -17,6 +17,7 @@ const seq_grow = @import("cuda_seq_grow.zig");
+ const pages_mod = @import("cuda_pages.zig");
+ const policy = @import("policy.zig");
+ const kv = @import("core").kv_pool;
++const latent_mod = @import("cuda_latent.zig");
+ 
+ pub const model_type = "glm5_next";
+ pub const formats: []const []const u8 = &.{ "modelopt-nvfp4", "modelopt-mixed" };
+@@ -192,6 +193,11 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
+         return err;
+     };
+     set.kv8 = o.kv8;
++    if (set.kv5 and !o.kv8) {
++        std.log.err("TF_GLM_KV5=1 needs --kv-cache fp8 (the 5-bit rows are the 8-bit cache's format)", .{});
++        return error.BadSetting;
++    }
++    if (set.kv5) std.log.info("TF_GLM_KV5: dsa rows of {d} bytes (5-bit Hadamard latent, {d} FP16 scales, int8 rope)", .{ latent_mod.q5.code_row + latent_mod.q5.scale_row, 512 / latent_mod.q5.group });
+     return startup.open(io, p, if (std.c.getenv("TF_KV_PAGES")) |v| std.mem.span(v) else null, set, cuda.tp_watch, StartArgs{ .gpa = gpa, .io = io, .ctx = ctx, .dir = dir, .o = o, .p = p, .roce_bytes = roce_bytes }, openRank);
+ }
+ 
+diff --git a/zig/src/families/glm/cuda_ranks.zig b/zig/src/families/glm/cuda_ranks.zig
+index 4f64fb6c0..b11ec38b8 100644
+--- a/zig/src/families/glm/cuda_ranks.zig
++++ b/zig/src/families/glm/cuda_ranks.zig
+@@ -10,6 +10,7 @@ const kv_shard = @import("cuda_kv_shard.zig");
+ /// The forward's knobs a rank reads from its environment (the Python family's names and defaults).
+ pub const Settings = struct {
+     kv8: bool = false, // --kv-cache fp8, supplied by the native options rather than an environment override
++    kv5: bool = false, // TF_GLM_KV5=1: the dsa's 5-bit rows (cuda_latent.kv5; needs TF_GLM_KV8_INT8=1 and --kv-cache fp8)
+     pages: bool = false, // TF_KV_PAGES as `open` resolves it (with the world and --kv-cache): every sequence on pages
+     prompt_fixed_k: bool = false, // TF_GLM_PROMPT_K: one (default) or shape (experimental fixed K slices)
+     tiled: bool = true, // TF_GLM_MM: 1 (the bf16 linears on glm_mm, tiled at load) or 0
+@@ -151,6 +152,25 @@ pub const Settings = struct {
+             problem.* = "TF_GLM_PROMPT_K=shape requires TF_GLM_MM=1";
+             return error.BadSetting;
+         }
++        if (get("TF_GLM_KV5")) |v| s.kv5 = !std.mem.eql(u8, v, "0");
++        if (s.kv5) {
++            const int8_on = if (get("TF_GLM_KV8_INT8")) |v| !std.mem.eql(u8, v, "0") else false;
++            const emul_on = if (get("TF_GLM_KV_EMUL")) |v| v.len != 0 else false;
++            const why: ?[]const u8 = if (!int8_on)
++                "TF_GLM_KV5=1 needs TF_GLM_KV8_INT8=1 (its rope plane is the int8 row's) and --kv-cache fp8"
++            else if (s.kv_split != 0)
++                "TF_GLM_KV5=1 with TF_GLM_KV_SPLIT: the split window's gather and pack move int8 rows only"
++            else if (s.kv_shard.word() != 0)
++                "TF_GLM_KV5=1 with TF_GLM_KV_SHARD: the owner's attention takes another rank's unrotated queries"
++            else if (emul_on)
++                "TF_GLM_KV5=1 with TF_GLM_KV_EMUL: the emulation writes int8 rows"
++            else
++                null;
++            if (why) |w| {
++                problem.* = w;
++                return error.BadSetting;
++            }
++        }
+         return s;
+     }
+ };
+@@ -177,10 +197,11 @@ pub fn environment(name: [:0]const u8) ?[]const u8 {
+ 
+ /// What every rank must agree on, as bytes the communicator carries.
+ pub const Fingerprint = extern struct {
+-    layout: u32 = 17, // this struct's version (16 had no l2pf words; 15 had the chunk words or the kv_shard words alone; 14 was without chunk; 13 num3's numerics or prefill3's pair alone)
++    layout: u32 = 18, // this struct's version (17 had no kv5 word; 16 had no l2pf words; 15 had the chunk words or the kv_shard words alone; 14 was without chunk; 13 num3's numerics or prefill3's pair alone)
+     world: u32,
+     rank: u32,
+     kv8: u32 = 0,
++    kv5: u32 = 0, // TF_GLM_KV5: every rank's dsa rows are the same bytes (a 5-bit rank would read int8 rows as 5-bit)
+     pages: u32 = 0, // TF_KV_PAGES: the engine's own sequence is made on pages at init, so every rank pages alike
+     prompt_fixed_k: u32,
+     tiled: u32,
+@@ -213,6 +234,7 @@ pub const Fingerprint = extern struct {
+         rank,
+         world,
+         kv8,
++        kv5,
+         pages,
+         prompt_fixed_k,
+         tiled,
+@@ -253,6 +275,7 @@ pub const Fingerprint = extern struct {
+     ) Fingerprint {
+         const f: Fingerprint = .{
+             .kv8 = @intFromBool(s.kv8),
++            .kv5 = @intFromBool(s.kv5),
+             .pages = @intFromBool(s.pages),
+             .world = @intCast(world),
+             .rank = @intCast(rank),
+@@ -290,6 +313,7 @@ pub fn mismatch(all: []const Fingerprint) ?Mismatch {
+         if (f.rank != r) return .{ .field = .rank, .rank = r };
+         const fields = .{
+             "kv8",
++            "kv5",
+             "pages",
+             "prompt_fixed_k",
+             "world",
+@@ -405,6 +429,7 @@ fn explain(f: Fingerprint.Field) []const u8 {
+         .rank => "a rank number given twice or out of order",
+         .world => "the ranks were started with different world sizes",
+         .kv8 => "--kv-cache fp8",
++        .kv5 => "TF_GLM_KV5",
+         .pages => "TF_KV_PAGES (unset or auto pages from two ranks)",
+         .prompt_fixed_k => "TF_GLM_PROMPT_K",
+         .tiled => "TF_GLM_MM",
+diff --git a/zig/src/families/glm/cuda_snapshot_layout.zig b/zig/src/families/glm/cuda_snapshot_layout.zig
+index 750f1335a..49200e268 100644
+--- a/zig/src/families/glm/cuda_snapshot_layout.zig
++++ b/zig/src/families/glm/cuda_snapshot_layout.zig
+@@ -71,16 +71,18 @@ pub const Plan = struct {
+         const head_cache = j >= st.caches.len;
+         const lat_at = if (head_cache) at else @import("cuda_state.zig").latHeld(at);
+         const ik_at = if (head_cache) at else @import("cuda_state.zig").ikHeld(at);
+-        const latent = try std.math.mul(usize, lat_at, lw * @as(usize, if (x.ls == 0) 2 else 1));
++        // 8-bit rows: their codes plane (latent.codeBytes: as wide as the row, 384 on the dsa's 5-bit rows, TF_GLM_KV5)
++        const latent_row = if (x.ls == 0) lw * 2 else latent_mod.codeBytes(lw);
++        const latent = try std.math.mul(usize, lat_at, latent_row);
+         const indexed = @import("cuda_state.zig").dsaIndexed(c, j, st.caches.len);
+         const ring = if (indexed) try std.math.mul(usize, @min(ik_at, st.ring_rows), st.ring_row) else 0;
+         const gate = if (c.dsa) 0 else ring; // glm_moe_dsa's ig rings are never written: its select reads ik only
+         const pooled = try std.math.mul(usize, @min(at / sparse.pool + 2, x.pk_rows), @as(usize, c.i_dim) * 2);
+-        const latent_row = lw * @as(usize, if (x.ls == 0) 2 else 1);
+         if (p.latent) {
+             try p.addLatent(st, x, x.lc, latent, page_rows * latent_row);
+             // 8-bit scales: beside the codes in the arena, or on pages a part's 512 after its codes; one FP32 a row
+-            // (E4M3), two on the dsa's int8 rows (TF_GLM_KV8_INT8=1), so a prefix keeps every row's scales
++            // (E4M3), two on the dsa's int8 rows (TF_GLM_KV8_INT8=1), 36 bytes on its 5-bit rows (TF_GLM_KV5), so a
++            // prefix keeps every row's scales
+             const sb = latent_mod.scaleBytes(lw);
+             if (x.ls != 0) try p.addLatent(st, x, x.ls, try std.math.mul(usize, lat_at, sb), page_rows * sb);
+         }
+diff --git a/zig/src/families/glm/cuda_state.zig b/zig/src/families/glm/cuda_state.zig
+index c96713383..63c7d07b3 100644
+--- a/zig/src/families/glm/cuda_state.zig
++++ b/zig/src/families/glm/cuda_state.zig
+@@ -172,6 +172,8 @@ fn stateSizes(gpa: std.mem.Allocator, w: *const weights.Weights, capacity: usize
+     // glm_moe_dsa's BF16 latent rows are kv_lora + rope (576) wide, as latentWriteFormat strides them; kv_lora alone
+     // left the last ninth of the context writing into the next cache (its ik)
+     // KV=fp8: E4M3 codes as wide (576 on the dsa, 512 on Flash), then their fp32 scales (latent.cacheBytes)
++    // TF_GLM_KV5: 5-bit codes then 36 scale bytes a row (latent.codeBytes, scaleBytes), the dsa's unpaged rows only
++    if (kv8 and latent.kv5() and (!c.dsa or table != null)) return error.Kv5Layout;
+     const lc_bytes = try latent.cacheBytes(if (table == null) latRows(capacity) else capacity, c.kv_lora + c.rope, kv8);
+     for (0..nd + 1) |j| {
+         const on: usize = @intFromBool(j < nd or head); // the last is the MTP layer's
+@@ -597,7 +599,7 @@ fn growRegion(gpa: std.mem.Allocator, w: *const weights.Weights, capacity: usize
+         const ik = 9 + 4 * j;
+         if (sizes[lc] > 0) {
+             gs[lc] = sizes[lc];
+-            planes[lc] = if (kv8) .{ .{ .off = 0, .row = lw }, .{ .off = rows * lw, .row = latent.scaleBytes(lw) } } else .{ .{ .off = 0, .row = lw * 2 }, .{ .off = 0, .row = 0 } };
++            planes[lc] = if (kv8) .{ .{ .off = 0, .row = latent.codeBytes(lw) }, .{ .off = rows * latent.codeBytes(lw), .row = latent.scaleBytes(lw) } } else .{ .{ .off = 0, .row = lw * 2 }, .{ .off = 0, .row = 0 } };
+             np[lc] = if (kv8) 2 else 1;
+             std.debug.assert(sizes[lc] == try latent.cacheBytes(rows, lw, kv8));
+         }
+@@ -736,11 +738,11 @@ pub const State = struct {
+         @memset(cur, 0);
+         const caches = try gpa.alloc(dsa_block.Caches, nd);
+         errdefer gpa.free(caches);
+-        for (caches, 0..) |*x, j| x.* = .{ .lc = p[8 + 4 * j], .ls = if (kv8) p[8 + 4 * j] + latRows(capacity) * (c.kv_lora + c.rope) else 0, .ik = p[9 + 4 * j], .ig = p[10 + 4 * j], .pk = p[11 + 4 * j], .pk_rows = if (c.dsa) 0 else pk_rows };
++        for (caches, 0..) |*x, j| x.* = .{ .lc = p[8 + 4 * j], .ls = if (kv8) p[8 + 4 * j] + latRows(capacity) * latent.codeBytes(c.kv_lora + c.rope) else 0, .ik = p[9 + 4 * j], .ig = p[10 + 4 * j], .pk = p[11 + 4 * j], .pk_rows = if (c.dsa) 0 else pk_rows };
+         const rings = try gpa.alloc(u64, 2 * (nd + 1));
+         for (0..nd + 1) |j| rings[2 * j ..][0..2].* = .{ p[9 + 4 * j], p[10 + 4 * j] };
+         const ring_rows = if (c.dsa) capacity else @min(capacity, index_ring); // glm_moe_dsa's ik rings span the context; rebases never fire
+-        var st: State = .{ .ring_rows = ring_rows, .ring_row = c.i_dim * 2, .rings = rings, .arena = a, .gpa = gpa, .capacity = capacity, .pos_dev = p[0], .conv = p[1], .rec = p[2], .proj = p[3], .save_k = p[4], .save_v = p[5], .save_g = p[6], .save_b = p[7], .cur = cur, .heads = s.kda.len(), .mtp_caches = .{ .lc = p[8 + 4 * nd], .ls = if (kv8) p[8 + 4 * nd] + @intFromBool(head) * latRows(capacity) * (c.kv_lora + c.rope) else 0, .ik = p[9 + 4 * nd], .ig = p[10 + 4 * nd], .pk = p[11 + 4 * nd], .pk_rows = if (c.dsa) 0 else pk_rows }, .mtp_pos_dev = p[12 + 4 * nd], .prompt_hidden = p[13 + 4 * nd], .kda_layers = nk, .caches = caches, .conv_c = 3 * n, .rec_layer = s.kda.len() * kda.dk * kda.dv * 4, .proj_layer = window_rows * kw, .proj_row = kw, .kv8 = kv8, .head = head, .grow = region };
++        var st: State = .{ .ring_rows = ring_rows, .ring_row = c.i_dim * 2, .rings = rings, .arena = a, .gpa = gpa, .capacity = capacity, .pos_dev = p[0], .conv = p[1], .rec = p[2], .proj = p[3], .save_k = p[4], .save_v = p[5], .save_g = p[6], .save_b = p[7], .cur = cur, .heads = s.kda.len(), .mtp_caches = .{ .lc = p[8 + 4 * nd], .ls = if (kv8) p[8 + 4 * nd] + @intFromBool(head) * latRows(capacity) * latent.codeBytes(c.kv_lora + c.rope) else 0, .ik = p[9 + 4 * nd], .ig = p[10 + 4 * nd], .pk = p[11 + 4 * nd], .pk_rows = if (c.dsa) 0 else pk_rows }, .mtp_pos_dev = p[12 + 4 * nd], .prompt_hidden = p[13 + 4 * nd], .kda_layers = nk, .caches = caches, .conv_c = 3 * n, .rec_layer = s.kda.len() * kda.dk * kda.dv * 4, .proj_layer = window_rows * kw, .proj_row = kw, .kv8 = kv8, .head = head, .grow = region };
+         if (paged) |q| {
+             st.table = p[14 + 4 * nd];
+             if (q.shard) st.ltable = p[15 + 4 * nd];
+-- 
+2.43.0
+

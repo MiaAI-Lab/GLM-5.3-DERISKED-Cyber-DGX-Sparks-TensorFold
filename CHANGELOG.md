@@ -1,4 +1,69 @@
 # Changelog
+- **2026-12-01** -- **5-bit KV rows, opt-in: `KV8_CODES=q5` (patches 0245-0251).** The default stays `KV8_CODES=int8`.
+  - **The row.** glm_moe_dsa's latent row (512 latent values, 64 rope values) as 420 bytes a layer a token against the
+    int8 row's 584: the 512 go through the 512-point Hadamard over sqrt(512) and are stored as 5-bit codes (-15..15)
+    with one BF16 scale (amax / 15) per 32 values; the 64 rope values keep the int8 row's codes and power-of-two scale.
+    38,136 bytes a token a rank against 50,928 (78 layers' rows and 21 index keys), about 1.3x the tokens in the same
+    memory. The absorb weights carry the rotation from the load, so neither the queries nor the context is rotated at
+    run time.
+  - **Patches.** 0245 `TF_GLM_KV_EMUL`, a quality study: int8 rows after a low-bit Hadamard round trip, to choose the
+    bits. 0246 the real rows (`TF_GLM_KV5=1`), their writer and readers. 0247 BF16 scales and the prompt attention's
+    5-bit loader on bf16 pairs, three CTAs an SM under policy bit 13. 0248 the rotation folded into `absorb.wk` and
+    `absorb.wv` at load (the two rotation passes it removes cost 6.3% of a 37K prefill). 0249 policy bit 26's dense
+    decode skip on the 5-bit rows (8 of 8 greedy replies the same with the bit on and off). Every change sits behind
+    `TF_GLM_KV5`; 0246's KV5-off boot scored KL 0 on all 72 windows against the build without it, and so did an
+    int8 boot of the 0249 image.
+  - **Quality** (72 windows x 2,048 tokens, KL against the int8 baseline's logits): raw 0.01599 code / 0.02452 docs.
+    Any small change to the KV rows lands near 0.014 / 0.022 on this panel: an 8-bit Hadamard row (about 45 dB) scores
+    0.01406 / 0.02162, and BF16 KV, which does not use these kernels, 0.0145 on the code windows it finished. So the
+    reference is that 8-bit control and the gate is the excess over it: **+0.0019 code / +0.0029 docs** (gate +0.003 /
+    +0.008). One 16,384-token window: 0.01936 (no control measured there). Needles: 3 of 3 at 120,000 tokens in a
+    131,072 window, 3 of 3 at 240,000 in a 262,144 window.
+  - **Speed** (131,072 window; prefill against the mean of two int8 boots, decode against an int8 boot in the same
+    window): prefill 1,285 / 1,337 tok/s at 9.4K / 37K against 1,289 / 1,310, and 1,310 against 1,284 on a
+    114,184-token prompt. Decode without drafts (`"draft": false`) 21.36 / 21.33 tok/s prose / code against 21.49 /
+    21.44 (-0.6% / -0.5%). With DFlash2 drafts 29.64 / 41.54 against 27.52 / 42.33; the 5-bit row changes the greedy
+    text and with it the tokens a round (prose 2.04 against 1.83, code 3.63 against 3.51), so the drafted figures mix
+    kernel time with acceptance. 256 tokens after the 114,184-token prompt: 30.4 tok/s against 29.6.
+  - **262,144 window with q5** (four Sparks, switchless ring): MemAvailable after boot 9.9 / 9.3 / 6.5 / 7.7 GiB
+    (ranks 0 to 3). Lowest through boot, needles and the long prompts: 9.6 / 9.1 / 1.9 / 7.6 GiB; rank 2's lows are
+    dips of a few seconds at each minute mark from another workload on that box, between which it held 5.2 to 6.0 GiB
+    (median 5.7). Slot resume with q5 rows: the 114,184-token prompt sent again resumed 110,592 rows (3.0 s to the
+    first token against 88.7 s) and gave the same reply token for token; with a different suffix it resumed 110,592
+    rows.
+  - **gr8's 4-bit row** (4 bits, a scale per 32; kindlingai/gr8's Hadamard plus low-bit KV), measured through 0245's
+    emulation: raw 0.02105 / 0.03210, excess +0.0070 / +0.0105, over the gate on both (2.3x and 1.3x), so it was not
+    built. 6 bits passes (+0.0010 / +0.0008) and saves less; 5 bits is the smallest row that passes.
+  - **Disk-kept states with q5 rows** (`LEARN_GIB=40`, `PROMPT_CACHE_GIB=3`, a 29,621-token prompt): a q5 state
+    written to disk resumed after a restart (28,672 tokens read in 3.2 s, 4.6 s to the first token against 22.5 s) with
+    the same reply token for token. q5 and int8 states never cross: they sit under different store identities, so a
+    q5 server pointed at an int8-only store (and the reverse) found nothing, prefilled and gave its own fresh reply;
+    the disk image's format word (patch 0246) refuses a mismatched file as well. Kept states need a prompt cache:
+    with this recipe's `PROMPT_CACHE_GIB=0` nothing reaches disk.
+  - **Soak at 262,144 with q5** (one stream, long prompts of 166K-218K tokens with slot resume, short prompts between):
+    14 requests over 12.6 minutes, none failed, no repeated output, decode steady (short prose 29.4-29.7 tok/s, code
+    39.8-41.0). It stopped at its 1.5 GiB floor: rank 2 dipped to 1,262 MiB at a minute mark. Other workloads on that
+    Spark take about 3.7 GB for some 10 s each minute; between dips the rank held 3.6-5.5 GiB.
+  - **KL at long context** (6 windows of 2,048 tokens after 190,000-token prefixes of their domain, 196,608 window;
+    patch 0250, `TF_GLM_DUMP_FROM`, keeps a dump to the scored tail): raw 0.01444 code / 0.02347 docs, no higher than
+    on the 2,048-token panel. The 8:64 control finished two code windows before the memory guard stopped it (twice,
+    at the same minute-mark dip on rank 2): on those two, q5's excess is +0.0011 (gate +0.003). No docs control at
+    this length.
+  - **Patch 0251.** `tf_glm_chunks_16_w576_i8_skip` (policy bit 26, int8 decode, patch 0223) was the one kernel of the
+    decode DSA chain launched as a dependent grid without the wait on entry that patch 0228 gives the others. It was
+    safe only because the launch before it never lets its dependents start early. It now waits like the rest. Control /
+    candidate / control at 131,072: 16 of 16 greedy replies identical, 72-window KL 0.00000 (top-1 1.0000), decode
+    27.47 / 42.35 tok/s with drafts (controls 27.37-27.54 / 42.10-42.37) and 21.59 / 21.52 without (21.54-21.55 /
+    21.51-21.55).
+  - **Soak at 196,608 with q5**, 30 minutes (long prompts of 127K-180K tokens with slot resume, short prompts
+    between): 46 requests, none failed, no repeated output, no drift (short prose 30.0-30.2 tok/s, code 41.4-41.7 in
+    the first and last five minutes). Lowest MemAvailable on rank 2 3,070 MiB at a minute mark, 1.5 GiB above the
+    soak's floor; the other ranks stayed above 9.9 GiB.
+  - **KL at long context with the control in both domains** (the same 6 windows after 150,000-token prefixes, 163,840
+    window): q5 0.01568 code / 0.02348 docs against the 8:64 control's 0.01547 / 0.02074, so **+0.0002 code / +0.0027
+    docs** (gate +0.003 / +0.008).
+  - **Not measured:** a switch fabric, six ranks, a 30-minute soak at 262,144 (rank 2's minute dips stop it there),
+    the MTP drafter (DFlash2 only), decode without drafts past 2,048 positions, `SHARED_KV` or `PARALLEL` above 1.
 - **2026-11-30** -- **Decode: the L2 prefetch sites read to the next site (patch 0243, policy bit 21); a ring of four
   takes the split `[q_a | kv_a]` slices (patch 0244).** `./start.sh`'s request policy mask goes from `0x7fcffd1c` to
   `0x7feffd1c` (bit 21 added); `./start-tp6.sh` keeps its mask (not measured at six ranks).

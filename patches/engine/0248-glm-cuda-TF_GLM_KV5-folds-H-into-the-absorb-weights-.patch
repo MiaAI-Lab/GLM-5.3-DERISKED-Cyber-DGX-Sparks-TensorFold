@@ -1,0 +1,281 @@
+From d808fb64b4b3313b88c956d626677840e4eb8684 Mon Sep 17 00:00:00 2001
+From: Javier <jvr0x@proton.me>
+Date: Tue, 1 Dec 2026 00:45:18 +0000
+Subject: [PATCH] glm cuda: TF_GLM_KV5 folds H into the absorb weights at load,
+ no rotation pass a layer
+
+---
+ zig/kernels/cuda/glm_glue_latent.cuh    | 18 -------
+ zig/src/families/glm/cuda_dsa_block.zig |  2 -
+ zig/src/families/glm/cuda_glue.zig      |  1 -
+ zig/src/families/glm/cuda_kv8_test.zig  | 69 ++++++++++++++++++++-----
+ zig/src/families/glm/cuda_latent.zig    | 39 +++++++++-----
+ zig/src/families/glm/cuda_native.zig    |  2 +-
+ zig/src/families/glm/cuda_weights.zig   |  5 ++
+ 7 files changed, 88 insertions(+), 48 deletions(-)
+
+diff --git a/zig/kernels/cuda/glm_glue_latent.cuh b/zig/kernels/cuda/glm_glue_latent.cuh
+index 2207b28ac..9781cfdbf 100644
+--- a/zig/kernels/cuda/glm_glue_latent.cuh
++++ b/zig/kernels/cuda/glm_glue_latent.cuh
+@@ -427,21 +427,3 @@ extern "C" __global__ void __launch_bounds__(576)
+   }
+ }
+ 
+-// TF_GLM_KV5: vector blockIdx.x's first 512 bf16 values (vectors `stride` values apart) through H / sqrt(512) in place,
+-// the writer's butterflies: the absorbed queries into the rows' rotated domain, the attention's context back out (H is
+-// symmetric and its own inverse). 512 threads, a vector a block.
+-extern "C" __global__ void __launch_bounds__(512) tf_glm_fwht_512(__nv_bfloat16* x, int64_t stride) {
+-  constexpr int L = glm_q5::L;
+-  __shared__ float v[L];
+-  const int d = threadIdx.x;
+-  __nv_bfloat16* p = x + (int64_t)blockIdx.x * stride;
+-  v[d] = __bfloat162float(p[d]);
+-  __syncthreads();
+-  for (int h = 1; h < L; h <<= 1) {
+-    const float t = (d & h) ? __fsub_rn(v[d ^ h], v[d]) : __fadd_rn(v[d], v[d ^ h]);
+-    __syncthreads();
+-    v[d] = t;
+-    __syncthreads();
+-  }
+-  p[d] = __float2bfloat16_rn(__fmul_rn(v[d], glm_q5::HS));
+-}
+diff --git a/zig/src/families/glm/cuda_dsa_block.zig b/zig/src/families/glm/cuda_dsa_block.zig
+index ba8a713e8..31f0cc4f0 100644
+--- a/zig/src/families/glm/cuda_dsa_block.zig
++++ b/zig/src/families/glm/cuda_dsa_block.zig
+@@ -177,8 +177,6 @@ pub fn prepareRows(set: glue.Set, stream: cuda.Stream, l: Layer, s: Scratch, x:
+     if (!two_kw and has_ix) try projection.matmul(set, stream, ix.kw, x, x_stride, s.ikr, s.mm_part, rows, kw_n, l.dims, false);
+     if (ix.gate != 0) try glue.router(set, stream, x, x_stride, ix.gate, s.igr, s.router_part, rows, l.dims, ix.d);
+     try latent.absorbQ(set, stream, s.q, l.wk, s.qa, rows, l.heads, l.qk - l.rope, l.qk, l.lw, l.rowW());
+-    // TF_GLM_KV5: each head's absorbed 512 into the rows' rotated domain (the roped 64 qa_rope writes later stay as they are)
+-    if (l.rope != 0 and latent.kv5()) try latent.rotate(set, stream, s.qa, l.rowW(), rows * l.heads);
+     if (qi and !two_qb and has_ix) {
+         const qr = qi_rows orelse [2]usize{ 0, rows };
+         if (qr[1] > qr[0]) try projection.matmul(set, stream, ix.qb, s.qr + qr[0] * l.q_lora * 2, l.q_lora, s.qi + qr[0] * ix.heads * ix.d * 2, s.mm_part, qr[1] - qr[0], ix.heads * ix.d, l.q_lora, false);
+diff --git a/zig/src/families/glm/cuda_glue.zig b/zig/src/families/glm/cuda_glue.zig
+index af5b6f41a..8bb791e4b 100644
+--- a/zig/src/families/glm/cuda_glue.zig
++++ b/zig/src/families/glm/cuda_glue.zig
+@@ -131,7 +131,6 @@ pub const Kernels = struct {
+     chunks_16_w576_q5: cuda.Function, // and the chunk kernels over them (dense / sparse, the 128-key split, fused)
+     chunks_16_w576_s4_q5: cuda.Function,
+     chunks_16_fused_w576_q5: cuda.Function,
+-    fwht_512: cuda.Function, // TF_GLM_KV5: the queries into the rows' rotated domain and the context back (H in place)
+     dsa_counts: cuda.Function, // policy bit 15 (neon #12): a split selection's counts from the position (glm_glue_index.cuh)
+     dec_split_qk: cuda.Function, // policy bit 31 (neon #3): a dense decode window's tiles' scores (glm_dec_split.cuh)
+     dec_split_pv: cuda.Function, // and their P.V a 64-column block at a time, the chunk kernel's walk
+diff --git a/zig/src/families/glm/cuda_kv8_test.zig b/zig/src/families/glm/cuda_kv8_test.zig
+index e4392a0f9..361230a58 100644
+--- a/zig/src/families/glm/cuda_kv8_test.zig
++++ b/zig/src/families/glm/cuda_kv8_test.zig
+@@ -528,7 +528,7 @@ test "GLM FP8 KV: q5 rows (TF_GLM_KV5) are 384 code bytes and 36 scale bytes fro
+     try t.expectEqual(@as(usize, 50_928), 78 * (try latent.cacheBytes(1, w, true)) + 21 * 256);
+ }
+ 
+-test "GLM FP8 KV: q5 rows take the q5 writer and readers, the rotation around them, and never the pow2-only kernels" {
++test "GLM FP8 KV: q5 rows take the q5 writer and readers, no rotation pass, and never the pow2-only kernels" {
+     const glue = @import("cuda_glue.zig");
+     const latent = @import("cuda_latent.zig");
+     kv5On();
+@@ -537,7 +537,6 @@ test "GLM FP8 KV: q5 rows take the q5 writer and readers, the rotation around th
+     var ks: glue.Kernels = undefined;
+     recording(&d, &ks);
+     Rec.arity[kid(ks.lat_write_q5_w576)] = 5;
+-    Rec.arity[kid(ks.fwht_512)] = 2;
+     Rec.arity[kid(ks.chunks_16_w576_q5)] = 3;
+     const set: glue.Set = .{ .glue = &ks };
+     const stream: cuda.Stream = .{ .d = &d, .handle = null };
+@@ -564,23 +563,65 @@ test "GLM FP8 KV: q5 rows take the q5 writer and readers, the rotation around th
+     Rec.n = 0;
+     try t.expect(!try latent.denseSplit(set, stream, 100, 200, 400, 300, p, 500, 600, 3, 16, 1, 0.125, 9000, 1 << 30));
+     try t.expectEqual(@as(usize, 0), Rec.n);
+-    // the rotation: 3 rows x 16 heads of absorbed queries (576 apart), then the context before expand_v (512 apart)
+-    try latent.rotate(set, stream, 100, w, 48);
++    // wv carries H from the load (foldQ5): expand_v takes the rotated context as it is, nothing else launched
+     try latent.expandV(set, stream, 700, 800, 900, 3, 16, 256, 512);
+-    try t.expectEqual(@as(usize, 3), Rec.n);
+-    try t.expectEqual(kid(ks.fwht_512), Rec.ids[0]);
+-    try t.expectEqualSlices(u64, &.{ 100, w }, Rec.args[0][0..2]);
+-    try t.expectEqual([3]u32{ 48, 1, 1 }, Rec.grid[0]);
+-    try t.expectEqual(@as(u32, 512), Rec.blocks[0]);
+-    try t.expectEqual(kid(ks.fwht_512), Rec.ids[1]);
+-    try t.expectEqualSlices(u64, &.{ 700, 512 }, Rec.args[1][0..2]);
+-    try t.expectEqual([3]u32{ 48, 1, 1 }, Rec.grid[1]);
+-    try t.expectEqual(kid(ks.expand_v), Rec.ids[2]);
++    try t.expectEqual(@as(usize, 1), Rec.n);
++    try t.expectEqual(kid(ks.expand_v), Rec.ids[0]);
+     // the emulation writes int8 rows: refused together
+     _ = setenv("TF_GLM_KV_EMUL", "5:32:0", 1);
+     defer _ = unsetenv("TF_GLM_KV_EMUL");
+     try t.expectError(error.Kv5WithKvEmul, latent.latentWriteFormat(set, stream, 100, w, 200, 400, .{}, 300, 3, w));
+-    try t.expectEqual(@as(usize, 3), Rec.n);
++    try t.expectEqual(@as(usize, 1), Rec.n);
++}
++
++test "GLM FP8 KV: q5 absorb weights folded at load score and expand as the rotation pass did, a rope tail untouched" {
++    const latent = @import("cuda_latent.zig");
++    const ref = @import("cuda_kv8_ref.zig");
++    try t.expectEqual(ref.q5_hs, latent.q5.hs);
++    var prng = std.Random.DefaultPrng.init(0x0248);
++    const rnd = prng.random();
++    var buf: [2 * 576 * 2]u8 = undefined;
++    var before: [2 * 576]u16 = undefined;
++    var row: [576]u16 = undefined;
++    var codes: [ref.q5_code_row]u8 = undefined;
++    var scales: [ref.q5_scale_row]u8 = undefined;
++    var vals: [576]f32 = undefined;
++    for (0..32) |_| {
++        for (&before, 0..) |*x, i| {
++            x.* = ref.bfBits((rnd.float(f32) * 2 - 1) * 0.05);
++            std.mem.writeInt(u16, buf[2 * i ..][0..2], x.*, .little);
++        }
++        try latent.foldQ5(&buf, 576);
++        for (0..2) |k| {
++            const w = before[576 * k ..][0..576];
++            var f: [512]f32 = undefined;
++            for (&f, 0..) |*x, d| x.* = ref.bf(w[d]);
++            ref.fwht512(&f);
++            // bit for bit the writer's transform: fp32 butterflies, times 1 / sqrt(512), bf16 nearest even
++            for (0..512) |d| try t.expectEqual(ref.bfBits(f[d] * ref.q5_hs), std.mem.readInt(u16, buf[2 * (576 * k + d) ..][0..2], .little));
++            for (512..576) |d| try t.expectEqual(w[d], std.mem.readInt(u16, buf[2 * (576 * k + d) ..][0..2], .little));
++            for (&row) |*x| x.* = ref.bfBits(rnd.float(f32) * 2 - 1);
++            ref.packQ5(&row, &codes, &scales);
++            ref.unpackQ5(&codes, &scales, &vals);
++            var c: [512]f32 = vals[0..512].*;
++            ref.fwht512(&c);
++            var folded: f64 = 0;
++            var rotated: f64 = 0;
++            var stored: f64 = 0;
++            var mag: f64 = 0;
++            for (0..512) |d| {
++                folded += f[d] * ref.q5_hs * vals[d];
++                rotated += ref.bf(w[d]) * (c[d] * ref.q5_hs);
++                stored += ref.bf(std.mem.readInt(u16, buf[2 * (576 * k + d) ..][0..2], .little)) * vals[d];
++                mag += @abs(f[d] * ref.q5_hs * vals[d]);
++            }
++            // dot(H w, y) = dot(w, H y) in fp32; through the bf16 weights within their rounding
++            try t.expect(@abs(folded - rotated) <= 1e-5 * mag + 1e-9);
++            try t.expect(@abs(stored - rotated) <= mag / 256 + 1e-9);
++        }
++    }
++    try t.expectError(error.LatentShape, latent.foldQ5(buf[0..1000], 512));
++    try t.expectError(error.LatentShape, latent.foldQ5(buf[0..1024], 256));
+ }
+ 
+ test "GLM FP8 KV: TF_GLM_KV5 needs the int8 rows, refuses the split, shard and emulated layouts, and every rank agrees" {
+diff --git a/zig/src/families/glm/cuda_latent.zig b/zig/src/families/glm/cuda_latent.zig
+index 13533029c..8673aec86 100644
+--- a/zig/src/families/glm/cuda_latent.zig
++++ b/zig/src/families/glm/cuda_latent.zig
+@@ -80,10 +80,9 @@ fn rowBlocks(f: cuda.Function, stream: cuda.Stream, in: u64, w: u64, out: u64, r
+ }
+ 
+ /// latent.expand_v (BF16 kv_b): out [rows][heads][dv] bf16 = o_lat [rows][heads][lw] . wv [heads][dv][lw].
+-/// TF_GLM_KV5: `ol` holds the attention's context in the rows' rotated domain; it goes back through H first (rotate).
++/// TF_GLM_KV5: `ol` holds the attention's context in the rows' rotated domain, which wv carries from the load (foldQ5).
+ pub fn expandV(set: glue.Set, stream: cuda.Stream, ol: u64, wv: u64, out: u64, rows: usize, heads: usize, dv: usize, lw: usize) !void {
+     if (dv != 256 or lw != 512) return error.LatentShape;
+-    if (kv5()) try rotate(set, stream, ol, lw, rows * heads);
+     if (mmaRows(set, rows, .{ ol, wv, out })) return headsMma(set.glue.latent_mma_nk, glue.latent_mma_smem[1], stream, ol, heads * lw, wv, out, heads * dv, rows, heads, dv, lw);
+     try rowBlocks(set.glue.expand_v, stream, ol, wv, out, rows, heads, dv / 16);
+ }
+@@ -138,7 +137,8 @@ test "TF_GLM_KV_EMUL: the kernel's word and the recency tier, and a malformed se
+ /// TF_GLM_KV5=1 (with --kv-cache fp8 and TF_GLM_KV8_INT8=1, glm_moe_dsa): the dsa's 8-bit rows become 420-byte rows,
+ /// the 512 latent values as signed 5-bit codes in the rotated domain y = H x (H the 512-point Sylvester Hadamard over
+ /// sqrt(512)) with one BF16 scale amax / 15 per 32 values, the 64 rope values the int8 row's (tf_glm_lat_write_q5_w576).
+-/// The queries go through H once a layer after their absorb and the context back through H before expand_v (rotate).
++/// The absorb weights carry H from the load (foldQ5): the absorbed queries come out rotated and expand_v takes the
++/// rotated context as it is.
+ pub fn kv5() bool {
+     const v = std.c.getenv("TF_GLM_KV5") orelse return false;
+     return !std.mem.eql(u8, std.mem.span(v), "0");
+@@ -153,6 +153,7 @@ pub const q5 = struct {
+     pub const group = 32; // rotated values a scale
+     pub const rope_scale = 512 / group * 2; // 32: the BF16 scales' bytes, then the rope's FP32
+     pub const scale_row = rope_scale + 4; // 36
++    pub const hs: f32 = 0.044194173824159216;
+ };
+ 
+ /// The bytes of one 8-bit latent row's codes: as wide as the row (E4M3, int8), or the 5-bit row's 384 on the dsa
+@@ -177,15 +178,29 @@ pub fn cacheBytes(capacity: usize, lw: usize, kv8: bool) !usize {
+     return std.math.mul(usize, capacity, row);
+ }
+ 
+-/// TF_GLM_KV5: `n` vectors' first 512 bf16 values (vectors `stride` values apart) through H / sqrt(512) in place
+-/// (tf_glm_fwht_512, the writer's butterflies). H is its own inverse: the absorbed queries go into the rows' rotated
+-/// domain (scores q . x = (H q) . (H x)) and the context comes back out of it (sum w x = H sum w (H x)).
+-pub fn rotate(set: glue.Set, stream: cuda.Stream, x: u64, stride: usize, n: usize) !void {
+-    if (n == 0) return;
+-    if (stride < 512) return error.LatentShape;
+-    var a: cuda.Args = .{};
+-    inline for (.{ x, @as(i64, @intCast(stride)) }) |v| a.add(v);
+-    try cuda.launch.launch(set.glue.fwht_512, .{ .grid = .{ .x = @intCast(n) }, .block = .{ .x = 512 } }, stream, &a);
++/// TF_GLM_KV5: the host bf16 vectors in `bytes` (`stride` values apart) into the rows' rotated domain at load: each
++/// one's first 512 values through H / sqrt(512) as the writer's butterflies (fp32 sums, then the 1 / sqrt(512) product,
++/// rounded to bf16 nearest even), the rest of the vector as it was. H is symmetric and its own inverse, so absorb.wk
++/// folded gives the rotated query (H (q . wk)) . y = (q . (H wk)) . y and absorb.wv folded takes the rotated context
++/// (H y) . wv = y . (H wv): no pass a layer rotates either.
++pub fn foldQ5(bytes: []u8, stride: usize) !void {
++    if (stride < 512 or bytes.len % (stride * 2) != 0) return error.LatentShape;
++    var at: usize = 0;
++    while (at < bytes.len) : (at += stride * 2) {
++        const row = bytes[at..][0..1024];
++        var v: [512]f32 = undefined;
++        for (&v, 0..) |*x, d| x.* = @bitCast(@as(u32, std.mem.readInt(u16, row[2 * d ..][0..2], .little)) << 16);
++        var h: usize = 1;
++        while (h < 512) : (h <<= 1) {
++            var t: [512]f32 = undefined;
++            for (&t, 0..) |*y, d| y.* = if (d & h != 0) v[d ^ h] - v[d] else v[d] + v[d ^ h];
++            v = t;
++        }
++        for (v, 0..) |x, d| {
++            const b: u32 = @bitCast(x * q5.hs);
++            std.mem.writeInt(u16, row[2 * d ..][0..2], @truncate((b + 0x7fff + ((b >> 16) & 1)) >> 16), .little);
++        }
++    }
+ }
+ 
+ /// On pages: the stream's table (i32 page ids) and the step from page to page in bytes and latent rows; 0: in order.
+diff --git a/zig/src/families/glm/cuda_native.zig b/zig/src/families/glm/cuda_native.zig
+index 3d15df9bb..c66a775fd 100644
+--- a/zig/src/families/glm/cuda_native.zig
++++ b/zig/src/families/glm/cuda_native.zig
+@@ -197,7 +197,7 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
+         std.log.err("TF_GLM_KV5=1 needs --kv-cache fp8 (the 5-bit rows are the 8-bit cache's format)", .{});
+         return error.BadSetting;
+     }
+-    if (set.kv5) std.log.info("TF_GLM_KV5: dsa rows of {d} bytes (5-bit Hadamard latent, {d} BF16 scales, int8 rope)", .{ latent_mod.q5.code_row + latent_mod.q5.scale_row, 512 / latent_mod.q5.group });
++    if (set.kv5) std.log.info("TF_GLM_KV5: dsa rows of {d} bytes (5-bit Hadamard latent, {d} BF16 scales, int8 rope), absorb weights rotated at load", .{ latent_mod.q5.code_row + latent_mod.q5.scale_row, 512 / latent_mod.q5.group });
+     return startup.open(io, p, if (std.c.getenv("TF_KV_PAGES")) |v| std.mem.span(v) else null, set, cuda.tp_watch, StartArgs{ .gpa = gpa, .io = io, .ctx = ctx, .dir = dir, .o = o, .p = p, .roce_bytes = roce_bytes }, openRank);
+ }
+ 
+diff --git a/zig/src/families/glm/cuda_weights.zig b/zig/src/families/glm/cuda_weights.zig
+index 19657da8c..94ca8a422 100644
+--- a/zig/src/families/glm/cuda_weights.zig
++++ b/zig/src/families/glm/cuda_weights.zig
+@@ -9,6 +9,7 @@ const shard = @import("cuda_shard.zig");
+ const X = cuda.experts.Nvfp4Experts;
+ const kda_block = @import("cuda_kda_block.zig");
+ const dsa_block = @import("cuda_dsa_block.zig");
++const latent = @import("cuda_latent.zig");
+ const mlp = @import("cuda_mlp.zig");
+ const moe = @import("cuda_moe.zig");
+ const quant = @import("cuda_quant.zig");
+@@ -339,9 +340,13 @@ const Loader = struct {
+         }
+         const per = c.nope + c.v_dim; // a head's kv_b rows: its keys (nope), then its values
+         const total = c.mla_heads * per;
++        const fold = latent.kv5();
++        if (fold and kv_wide != null) return error.Kv5Mxfp8Absorb;
+         for (h.lo..h.hi) |head| try absorbRows(L, kv_wide, kv_b, kv_name, head * per, head * per + c.nope, total);
++        if (fold) try latent.foldQ5(L.host.items, c.kv_lora);
+         const wk = try L.put("layers.{d}.dsa.absorb.wk", .{i});
+         for (h.lo..h.hi) |head| try absorbRows(L, kv_wide, kv_b, kv_name, head * per + c.nope, (head + 1) * per, total);
++        if (fold) try latent.foldQ5(L.host.items, c.kv_lora);
+         const wv = try L.put("layers.{d}.dsa.absorb.wv", .{i});
+         const o: projection.Proj = if (c.exl3_e4m3 and try x8.present(L, "layers.{d}.self_attn.o_proj", .{i}))
+             .{ .x8 = try x8.keep(L, .{ .a = try x8.mat(L, "layers.{d}.self_attn.o_proj", .{i}, .{ .ins = .{ h.lo * c.v_dim, h.hi * c.v_dim } }) }) }
+-- 
+2.43.0
+

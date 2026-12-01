@@ -413,7 +413,9 @@ CONTEXT_FIT_MARGIN="${CONTEXT_FIT_MARGIN:-0.93}" # share of the computed window 
 # 8K agent panel it adds +0.03-0.06 nats of KL a window against BF16 KV (gate: +0.005), E4M3's 3-bit mantissa.
 KV="${KV:-fp8}"                               # owner 2026-11-16: 8-bit KV is the default (KV=bf16 opts out)
 # KV8_CODES (with KV=fp8): int8 = int8 codes, two power-of-two scales a row (engine patch 0164, TF_GLM_KV8_INT8=1;
-# row RMS error 0.96% vs E4M3 2.67%); e4m3 = the E4M3 codes of patch 0162.
+# row RMS error 0.96% vs E4M3 2.67%); e4m3 = the E4M3 codes of patch 0162; q5 = 5-bit codes of the latent after a
+# Hadamard rotation, a scale per 32 values, the rope plane int8 (engine patches 0246-0249, TF_GLM_KV5=1): 420 B a
+# layer against 584, 38,136 B a token a rank against 50,928. Opt-in; needs KV_PAGES=off, KV_SPLIT=0, KV_SHARD=0.
 KV8_CODES="${KV8_CODES:-int8}"
 # TF_KV_PAGES. off here: the DSA's latent cache keeps a BF16 window per stream — its kernels refuse paged rows
 # outright (a pt table of any kind), so on and auto (which resolves to pages for bf16) fail at attention as well.

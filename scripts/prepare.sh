@@ -172,6 +172,9 @@ validate_config() {
   [[ "$KV_SHARD" =~ ^[01]$ ]] || fail E_CONFIG 'KV_SHARD must be 0 or 1 (TF_GLM_KV_SHARD).'
   [[ "$KV_SHARD" == 0 || ( "$KV" == fp8 && "$KV_PAGES" == on && "$DRAFTER" != mtp && "$PARALLEL" != 1 ) ]] \
     || fail E_CONFIG 'KV_SHARD=1 needs KV=fp8, KV_PAGES=on, DRAFTER=dflash2 or none, and PARALLEL=auto or above 1.'
+  [[ "$KV8_CODES" =~ ^(int8|e4m3|q5)$ ]] || fail E_CONFIG 'KV8_CODES must be int8, e4m3 or q5.'
+  [[ "$KV8_CODES" != q5 || ( "$KV" == fp8 && "$KV_PAGES" == off && "${KV_SPLIT:-0}" == 0 && "$KV_SHARD" == 0 ) ]] \
+    || fail E_CONFIG 'KV8_CODES=q5 needs KV=fp8, KV_PAGES=off, KV_SPLIT=0 and KV_SHARD=0.'
   [[ "$L2PF" =~ ^[01]$ ]] || fail E_CONFIG 'L2PF must be 0 or 1 (TF_GLM_L2PF).'
   is_number "$LEARN_MIN_FREE_GIB" || fail E_CONFIG 'LEARN_MIN_FREE_GIB must be a number of GiB.'
   [[ -z "$PROMPT_CACHE_MIN_GIB" ]] || is_number "$PROMPT_CACHE_MIN_GIB" \

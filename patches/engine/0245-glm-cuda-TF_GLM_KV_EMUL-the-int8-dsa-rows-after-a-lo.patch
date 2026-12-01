@@ -1,0 +1,182 @@
+From cbaceec52c9b149f3557ec4fe0df367abc0a29b1 Mon Sep 17 00:00:00 2001
+From: port <port@local>
+Date: Mon, 30 Nov 2026 13:13:01 +0000
+Subject: [PATCH] glm cuda: TF_GLM_KV_EMUL, the int8 dsa rows after a low-bit
+ Hadamard round trip (quality study)
+
+---
+ zig/kernels/cuda/glm_glue_latent.cuh   | 67 ++++++++++++++++++++++++++
+ zig/src/families/glm/cuda_glue.zig     |  1 +
+ zig/src/families/glm/cuda_kv_split.zig |  1 +
+ zig/src/families/glm/cuda_latent.zig   | 49 +++++++++++++++++++
+ 4 files changed, 118 insertions(+)
+
+diff --git a/zig/kernels/cuda/glm_glue_latent.cuh b/zig/kernels/cuda/glm_glue_latent.cuh
+index f12c9e268..14ad4c685 100644
+--- a/zig/kernels/cuda/glm_glue_latent.cuh
++++ b/zig/kernels/cuda/glm_glue_latent.cuh
+@@ -259,3 +259,70 @@ extern "C" __global__ void __launch_bounds__(576)
+   if (d == 0) scales[2 * at] = s;
+   if (d == 512) scales[2 * at + 1] = s;
+ }
++
++// TF_GLM_KV_EMUL=<bits>:<group>:<recent> (quality study, off by default): tf_glm_lat_write_i8_w576's row with the 512
++// latent values first taken through a candidate low-bit row: y = H x (the 512-point Sylvester Hadamard over sqrt(512)),
++// signed codes of `bits` bits with one FP16 scale amax / qmax per `group` values, and back through H. The rope values
++// and the int8 store are unchanged, so every reader stays the int8 one. back > 0: the source is the stored int8 row
++// `back` slots behind (the recency tier: rows are stored at int8 and take the low-bit round trip once they age).
++extern "C" __global__ void __launch_bounds__(576)
++    tf_glm_lat_write_i8_w576_emu(const __nv_bfloat16* lat, int64_t stride, unsigned char* cache, float* scales,
++                                 const int* pos, int64_t cfg, int64_t back) {
++  constexpr int W = 576, L = 512;
++  const int64_t r = blockIdx.x, at = (int64_t)pos[0] + r - back;
++  if (at < 0) return;
++  const int d = threadIdx.x;
++  const int nbits = (int)(cfg & 0xFF), group = (int)((cfg >> 8) & 0xFF);
++  __shared__ float v[L];
++  __shared__ float red[W / 32];
++  float x = back > 0 ? __fmul_rn((float)(int8_t)cache[at * W + d], scales[2 * at + (d >= L ? 1 : 0)])
++                     : __bfloat162float(lat[r * stride + d]);
++  if (d < L) v[d] = x;
++  __syncthreads();
++  for (int pass = 0; pass < 2; ++pass) {
++    for (int h = 1; h < L; h <<= 1) {
++      float t = 0.0f;
++      if (d < L) t = (d & h) ? __fsub_rn(v[d ^ h], v[d]) : __fadd_rn(v[d], v[d ^ h]);
++      __syncthreads();
++      if (d < L) v[d] = t;
++      __syncthreads();
++    }
++    float t = 0.0f;
++    if (d < L) {
++      t = __fmul_rn(v[d], 0.044194173824159216f);
++      if (pass == 0) {
++        const int g0 = d - d % group;
++        float amax = 0.0f;
++        for (int i = 0; i < group; ++i) amax = fmaxf(amax, fabsf(v[g0 + i]));
++        amax = __fmul_rn(amax, 0.044194173824159216f);
++        const float qmax = (float)((1 << (nbits - 1)) - 1);
++        const float sc = __half2float(__float2half_rn(__fdiv_rn(amax, qmax)));
++        t = sc > 0.0f ? __fmul_rn(fminf(fmaxf(rintf(__fdiv_rn(t, sc)), -qmax), qmax), sc) : 0.0f;
++      }
++    }
++    __syncthreads();
++    if (d < L) v[d] = t;
++    __syncthreads();
++  }
++  if (d < L) x = __bfloat162float(__float2bfloat16_rn(v[d]));
++  float amax = fabsf(x);
++#pragma unroll
++  for (int o = 16; o > 0; o /= 2) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
++  if ((d & 31) == 0) red[d >> 5] = amax;
++  __syncthreads();
++  if (d < L) {
++    amax = red[0];
++#pragma unroll
++    for (int i = 1; i < 16; ++i) amax = fmaxf(amax, red[i]);
++  } else {
++    amax = fmaxf(red[16], red[17]);
++  }
++  const int bits = __float_as_int(__fdiv_rn(amax, 127.0f));
++  int e = ((bits >> 23) & 0xFF) + ((bits & 0x7FFFFF) != 0 ? 1 : 0);
++  e = min(max(e, 1), 254);
++  const float s = __int_as_float(e << 23), inv = __int_as_float((254 - e) << 23);
++  const int q = max(-127, min(127, __float2int_rn(__fmul_rn(x, inv))));
++  cache[at * W + d] = (unsigned char)(int8_t)q;
++  if (d == 0) scales[2 * at] = s;
++  if (d == L) scales[2 * at + 1] = s;
++}
+diff --git a/zig/src/families/glm/cuda_glue.zig b/zig/src/families/glm/cuda_glue.zig
+index d73daf4fb..11c555608 100644
+--- a/zig/src/families/glm/cuda_glue.zig
++++ b/zig/src/families/glm/cuda_glue.zig
+@@ -122,6 +122,7 @@ pub const Kernels = struct {
+     chunks_16_w576_s4_fp8: cuda.Function,
+     chunks_16_fused_w576_fp8: cuda.Function,
+     lat_write_i8_w576: cuda.Function, // TF_GLM_KV8_INT8=1: the same cache layout holding int8 codes, two scales a row
++    lat_write_i8_w576_emu: cuda.Function, // TF_GLM_KV_EMUL: that row with its latent through a low-bit Hadamard row first
+     chunks_16_w576_i8: cuda.Function,
+     chunks_16_w576_i8_skip: cuda.Function, // policy bit 26 (U5x): the dense chunks without their keyless tiles
+     chunks_16_w576_s4_i8: cuda.Function,
+diff --git a/zig/src/families/glm/cuda_kv_split.zig b/zig/src/families/glm/cuda_kv_split.zig
+index 5b0148644..d3d3528e5 100644
+--- a/zig/src/families/glm/cuda_kv_split.zig
++++ b/zig/src/families/glm/cuda_kv_split.zig
+@@ -460,6 +460,7 @@ pub const Ctx = struct {
+         const v = dsa_block.attendScratch(l, s, 0);
+         var stamp = prof.span(k.prof, stream, .cache_write);
+         try dsa_block.kvRope(set, stream, l, s.dp, v.lat, pos, rows);
++        if (try latent.KvEmul.get()) |e| if (e.recent != 0) return error.KvSplitLayout; // the recency tier reads rows behind the window's bases
+         // the window's rows in the cache's format into wc / ws (row r at pos + r of bases moved back), then kept
+         try latent.latentWriteFormat(set, stream, v.lat, l.rowW(), x.wc -% host_pos * x.cb, if (x.kv8) x.ws -% host_pos * x.sb else 0, .{}, pos, rows, l.rowW());
+         try x.ownRowsOf(stream, x.wc, x.cb, false, c.lc, pos, rows, x.cb);
+diff --git a/zig/src/families/glm/cuda_latent.zig b/zig/src/families/glm/cuda_latent.zig
+index a1b046afb..3c625ed95 100644
+--- a/zig/src/families/glm/cuda_latent.zig
++++ b/zig/src/families/glm/cuda_latent.zig
+@@ -93,6 +93,46 @@ pub fn int8() bool {
+     return !std.mem.eql(u8, std.mem.span(v), "0");
+ }
+ 
++/// TF_GLM_KV_EMUL=<bits>:<group>:<recent> (quality study, with TF_GLM_KV8_INT8=1): the dsa's int8 rows hold their 512
++/// latent values after a round trip through a low-bit Hadamard row (tf_glm_lat_write_i8_w576_emu). Unset: no change.
++pub const KvEmul = struct {
++    /// The kernel's word: the code bits (4..8) in bits 0-7, the values a scale covers (16, 32 or 64) in bits 8-15.
++    cfg: i64,
++    /// The rows kept at int8 behind the write position before the round trip (0: every row takes it when written).
++    recent: i64,
++
++    /// The environment's setting (parse), logged once a process.
++    pub fn get() !?KvEmul {
++        const v = std.c.getenv("TF_GLM_KV_EMUL") orelse return null;
++        const e = try parse(std.mem.span(v)) orelse return null;
++        if (!logged.swap(true, .monotonic)) std.log.info("TF_GLM_KV_EMUL: dsa latent rows through {d}-bit Hadamard codes, {d} values a scale, {d} recent rows kept at int8", .{ e.cfg & 0xFF, e.cfg >> 8, e.recent });
++        return e;
++    }
++
++    /// "<bits>[:<group>[:<recent>]]": null when empty, error.KvEmulSetting when malformed (an arm that silently ran
++    /// as the baseline would score KL 0).
++    pub fn parse(s: []const u8) !?KvEmul {
++        if (s.len == 0) return null;
++        var it = std.mem.splitScalar(u8, s, ':');
++        const bits = std.fmt.parseInt(i64, it.next().?, 10) catch return error.KvEmulSetting;
++        const group = std.fmt.parseInt(i64, it.next() orelse "32", 10) catch return error.KvEmulSetting;
++        const recent = std.fmt.parseInt(i64, it.next() orelse "0", 10) catch return error.KvEmulSetting;
++        if (it.next() != null or bits < 2 or bits > 8 or (group != 16 and group != 32 and group != 64) or recent < 0) return error.KvEmulSetting;
++        return .{ .cfg = bits | (group << 8), .recent = recent };
++    }
++
++    var logged: std.atomic.Value(bool) = .init(false);
++};
++
++test "TF_GLM_KV_EMUL: the kernel's word and the recency tier, and a malformed setting refused" {
++    const t = std.testing;
++    try t.expectEqual(@as(?KvEmul, .{ .cfg = 4 | (32 << 8), .recent = 0 }), try KvEmul.parse("4:32:0"));
++    try t.expectEqual(@as(?KvEmul, .{ .cfg = 6 | (64 << 8), .recent = 8192 }), try KvEmul.parse("6:64:8192"));
++    try t.expectEqual(@as(?KvEmul, .{ .cfg = 5 | (32 << 8), .recent = 0 }), try KvEmul.parse("5"));
++    try t.expectEqual(@as(?KvEmul, null), try KvEmul.parse(""));
++    for ([_][]const u8{ "4:48:0", "1:32:0", "9:32", "4:32:-1", "4:32:0:7", "four", "4::0" }) |bad| try t.expectError(error.KvEmulSetting, KvEmul.parse(bad));
++}
++
+ /// The bytes of one 8-bit latent row's FP32 scales: two on the dsa's 576-wide int8 rows (TF_GLM_KV8_INT8=1: the 512
+ /// latent values', the 64 rope values', as tf_glm_lat_write_i8_w576 writes them), one on E4M3 rows. Every place that
+ /// sizes, copies or keeps the scale plane takes it from here.
+@@ -121,6 +161,15 @@ pub fn latentWriteFormat(set: glue.Set, stream: cuda.Stream, lat: u64, lat_strid
+         if (t.pt != 0) return error.LatentShape;
+         var b: cuda.Args = .{};
+         inline for (.{ lat, @as(i64, @intCast(lat_stride)), cache, scales, pos }) |v| b.add(v);
++        if (try KvEmul.get()) |e| {
++            if (!int8()) return error.KvEmulNeedsInt8;
++            const shape: cuda.launch.Config = .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = glue.dsa_row } };
++            // Reason: with a recency tier the fresh rows are stored at int8 and the rows `recent` slots behind take the round trip.
++            if (e.recent != 0) try cuda.launch.launch(set.glue.lat_write_i8_w576, shape, stream, &b);
++            var o: cuda.Args = .{};
++            inline for (.{ lat, @as(i64, @intCast(lat_stride)), cache, scales, pos, e.cfg, e.recent }) |v| o.add(v);
++            return cuda.launch.launch(set.glue.lat_write_i8_w576_emu, shape, stream, &o);
++        }
+         return cuda.launch.launch(if (int8()) set.glue.lat_write_i8_w576 else set.glue.lat_write_fp8_w576, .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = glue.dsa_row } }, stream, &b);
+     }
+     if (lw != 512) return error.LatentShape;
+-- 
+2.43.0
+
