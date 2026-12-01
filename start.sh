@@ -39,11 +39,12 @@ if [[ ( "$_start_fmt" == k4 || "$_start_fmt" == derisked ) && -z "${MODEL_DIR:-}
   # Owner 2026-11-25: reserve 4 GiB (a 2.9 GiB process on spark1 stopped an idle server at 3), so back to 262,144.
   export KV_SPLIT=${KV_SPLIT:-0} CONTEXT=${CONTEXT:-262144} CONTEXT_MAX=${CONTEXT_MAX:-1048576} MEMORY_RESERVE_GIB=${MEMORY_RESERVE_GIB:-4}
   # The unified + neon stack (patches 0218-0242; docs/unified-opt-results.md, docs/neon-opt-results.md): request policy
-  # mask 0x7fcffd1c (adds dflash_mesh bit 17 for split DFlash2 qkv/o, dsa_pdl, counts_local, absorb_one, index_scan_split)
+  # mask 0x7feffd1c (adds dflash_mesh bit 17 for split DFlash2 qkv/o, dsa_pdl, counts_local, absorb_one, index_scan_split;
+  # bit 21, patch 0243: the L2 prefetch sites read the window's next weights until the next site forks)
   # and their boot switches; every reply identical to the stack without them. NEON_STACK=0: none of it.
   # Placed before any RANK_EXTRA_ENV given, so a value set there wins.
   if [[ "${NEON_STACK:-1}" == 1 ]]; then
-    neon_env="TF_GLM_POLICY_REQUESTS=1 TF_GLM_POLICY_DEFAULT=0x7fcffd1c TF_GLM_UNI_EY_BF16=1 TF_GLM_UNI_KSPLIT_ALL=1 TF_GLM_UNI_X3_ONCE=1"
+    neon_env="TF_GLM_POLICY_REQUESTS=1 TF_GLM_POLICY_DEFAULT=0x7feffd1c TF_GLM_UNI_EY_BF16=1 TF_GLM_UNI_KSPLIT_ALL=1 TF_GLM_UNI_X3_ONCE=1"
     neon_env+=" TF_GLM_NEON_BUFS=1 TF_GLM_NEON_DF_DOWN=1 TF_GLM_NEON_DF_FC=1 TF_GLM_NEON_FOLD=1"
     export RANK_EXTRA_ENV="$neon_env${RANK_EXTRA_ENV:+ $RANK_EXTRA_ENV}"
   fi

@@ -1,4 +1,44 @@
 # Changelog
+- **2026-11-30** -- **Decode: the L2 prefetch sites read to the next site (patch 0243, policy bit 21); a ring of four
+  takes the split `[q_a | kv_a]` slices (patch 0244).** `./start.sh`'s request policy mask goes from `0x7fcffd1c` to
+  `0x7feffd1c` (bit 21 added); `./start-tp6.sh` keeps its mask (not measured at six ranks).
+  - **0243.** By the weights' sizes a 2-row verify reads about 9.8 GB a rank in about 60 ms, some 160 GB/s against the
+    ~240 GB/s its big kernels reach: the bus idles under the all-gathers, the attention chain and the small kernels
+    between the big reads. `TF_GLM_L2PF` reads the next weights into L2 there, but bits 16 and 29
+    stop each site when its all-gather ends, and on a path without the split slices they read `proj_dec` (never read
+    there) and never fork site q. Bit 21 gives each site the weights the window reads next on the path it takes, in
+    read order (n: the next layer's `[q_a | kv_a]` and `q_b`; q: the indexer's projections, `wk`, `wv`; o: `o_proj`;
+    f: the router and the shared expert), paces them at 250 GB/s, and lets a site read until the next one forks. It
+    stands in for bits 16 and 29 where a request (or the default) asks. It reads weight memory and writes nothing.
+    Knobs, the same on every rank: `TF_GLM_L2PF4_PACE` (GB/s), `TF_GLM_L2PF4_MB` (budgets n,f,o,q and n on the
+    replicated path, in MiB), `TF_GLM_L2PF4_NEXT=0` (sites stop where bit 16's do).
+  - **0244.** With `ROCE_RING=1` a decode window ran the replicated `[q_a | kv_a]` projection (15.4 MiB a layer a rank),
+    because the split slices (4.1 MiB) asked for the mesh. The ring's all-gather carries the same bytes, so the window
+    takes the slices, as on a switch. Policy bit 5 still asks for the replicated projection.
+  - **Measured** (ring, Derisked, 196,608 tokens), A then B in one boot by request policy, six prompts (prose, code,
+    JSON, thinking), three pairs each, 384 tokens: the new default against the shipped ring (bits 16 and 29, replicated
+    projection) **+7.1%** decode (+6.1% to +8.0% by prompt, 18 of 18 pairs up); 0244 alone +3.8%; 0243 alone +1.3% on
+    the split path and +3.7% on the replicated one. `scripts/tests/bench.py`: decode prose 25.1 -> 27.1 tok/s, code
+    39.2 -> 42.0; prefill 1,281 / 1,328 -> 1,267 / 1,310 tok/s at 9.4K / 37K (not on the prompt path; inside the
+    spread between boots). Bit 21's settings on the replicated path, each in its own boot: 150 GB/s +3.4%, 250
+    +3.7%, 400 +3.6%; sites stopped at their gather's end +2.3%.
+  - **Replies:** 12 of 12 identical to the 2026-11-29 NCCL boot (8 greedy, 4 seeded), 14 of 14 greedy panel replies
+    identical to the build without the two patches, and the same reply on both arms of every A/B pair.
+  - **A switch** was not run. Its decode already takes the split slices, so 0244 changes nothing there; 0243 measured
+    +1.3% to +1.5% on that path on the ring.
+  - **Correction to 2026-11-29.** That entry's A/B of the split projection on the ring (-0.13% / -0.08%) sent
+    `tf_policy` as a JSON string. The server takes an integer and ignores anything else, so both arms ran the default
+    mask. Measured with integer masks, the split projection is the +3.8% above.
+  - **Measured negative, nothing shipped: the draft-window rule.** 2,283 rounds traced with all seven DFlash2 drafts
+    verified (`TF_GLM_DFLASH2_TRACE=1 TF_GLM_DFLASH2_FORCE=8`, 16 prompts), then replayed offline under other rules.
+    The shipped rule (chain cut at 0.7) is within about 1% of a rule calibrated on the same prompts (+1.7% in sample,
+    -0.5% held out); verifying exactly the drafts that land would be +17.6%, which the selector's chances cannot tell
+    apart. Keeping the unverified tail of a block for the next window (no drafter pass when the next token matches it)
+    replayed at 0%.
+  - **Needle** (ring, 131,072 tokens): a 120,354-token prompt, needle at depth 0.90, found; 12 of 12 replies identical
+    after it. At 196,608 the memory guard stopped the server during the bench's 37K prefill that day: a rank that also
+    ran other workloads fell to 1.8 GiB, under the 2 GiB floor (it kept 3.9 GiB at 131,072). The patches add two
+    tables of addresses and no buffers.
 
 - **2026-11-29** -- **Four Sparks cabled as a ring: the decode all-gathers by RoCE (`ROCE_RING=1`, default).**
   `./start-switchless.sh` left every collective on NCCL's ring algorithm (`TF_ROCE=0`). The engine's RoCE ring
@@ -18,7 +58,8 @@
     1,281 / 1,328 -> 1,239 / 1,297 tok/s (decode 24.8 / 38.6). The wire direction is not what limits the prompt
     exchange, and the reversed half changes the fp32 sum order: dropped. The split `[q_a | kv_a]` projection gathered
     by the RoCE ring instead of the replicated projection measured -0.13% / -0.08% (prose / code, policy bit 5 A/B in
-    one boot, short prompts), inside noise; no log line confirmed the split path ran: dropped. Routing the index-scan
+    one boot, short prompts), inside noise; no log line confirmed the split path ran: dropped. (That A/B never
+    switched paths: see 2026-11-30.) Routing the index-scan
     candidates (32,768+ keys) by the RoCE ring was not exercised.
   - **Needle** on the ring with `ROCE_RING=1` (196,608 tokens): a 181,762-token prompt, needle at depth 0.90,
     found; 12 of 12 replies identical to the NCCL boot on that boot too. The RoCE ring region adds ~40 MiB pinned a
