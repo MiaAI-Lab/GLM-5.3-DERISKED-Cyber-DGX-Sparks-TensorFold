@@ -49,6 +49,12 @@
     on the 2,048-token panel. The 8:64 control finished two code windows before the memory guard stopped it (twice,
     at the same minute-mark dip on rank 2): on those two, q5's excess is +0.0011 (gate +0.003). No docs control at
     this length.
+  - **Patch 0251.** `tf_glm_chunks_16_w576_i8_skip` (policy bit 26, int8 decode, patch 0223) was the one kernel of the
+    decode DSA chain launched as a dependent grid without the wait on entry that patch 0228 gives the others. It was
+    safe only because the launch before it never lets its dependents start early. It now waits like the rest. Control /
+    candidate / control at 131,072: 16 of 16 greedy replies identical, 72-window KL 0.00000 (top-1 1.0000), decode
+    27.47 / 42.35 tok/s with drafts (controls 27.37-27.54 / 42.10-42.37) and 21.59 / 21.52 without (21.54-21.55 /
+    21.51-21.55).
   - **Not measured:** a switch fabric, six ranks, a 30-minute soak (it stopped at 12.6 minutes, above), the MTP drafter
     (DFlash2 only), a docs control at long context, decode without drafts past 2,048 positions, `SHARED_KV` or
     `PARALLEL` above 1.

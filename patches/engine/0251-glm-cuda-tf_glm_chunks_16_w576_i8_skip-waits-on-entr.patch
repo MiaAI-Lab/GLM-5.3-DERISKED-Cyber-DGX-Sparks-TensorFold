@@ -1,0 +1,25 @@
+From f2d03c7d0c4121167a352100adc299ebbb36d6f7 Mon Sep 17 00:00:00 2001
+From: Javier <jvr0x@proton.me>
+Date: Tue, 1 Dec 2026 11:12:59 +0000
+Subject: [PATCH] glm cuda: tf_glm_chunks_16_w576_i8_skip waits on entry like
+ the rest of the decode DSA chain
+
+---
+ zig/kernels/cuda/glm_glue_attn.cuh | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/zig/kernels/cuda/glm_glue_attn.cuh b/zig/kernels/cuda/glm_glue_attn.cuh
+index 3432004e7..f41377e02 100644
+--- a/zig/kernels/cuda/glm_glue_attn.cuh
++++ b/zig/kernels/cuda/glm_glue_attn.cuh
+@@ -804,6 +804,7 @@ extern "C" __global__ void __launch_bounds__(256)
+     tf_glm_chunks_16_w576_i8_skip(const __nv_bfloat16* qa, const unsigned char* lc, const float* scales, const int* pos,
+                                   const int* tok, const int* cnt, float* po, float* pm, float* pl, int64_t rows,
+                                   int64_t heads, int64_t w, float scale, int sparse) {
++  glm_triton::pdl_enter();
+   glm_attn::chunks_wide<16, true, false, glm_attn::DSA_LW, glm_attn::CH, true, true>(
+       qa, reinterpret_cast<const __nv_bfloat16*>(lc), pos, tok, cnt, po, pm, pl, rows, heads, w, scale, sparse, nullptr,
+       0, scales);
+-- 
+2.43.0
+
