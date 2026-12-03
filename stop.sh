@@ -13,10 +13,14 @@ export TP=6 GLM_TP6=1   # TP=6 makes worker_ids cover all five workers; a TP4 ru
 source ./scripts/prepare.sh
 # shellcheck source=scripts/tp6.sh
 source ./scripts/tp6.sh
+# A four-Spark setup (./start.sh, ./start-switchless.sh) lists only WORKER..WORKER3: with WORKER4 and WORKER5 both
+# unset, stop those four ranks instead of asking for two Sparks that do not exist.
+[[ -n "$WORKER4$WORKER5" ]] || export TP=4 TP6_RANKS=4
 [[ "$STOP_TIMEOUT" =~ ^[1-9][0-9]*$ && "$LOG_KEEP" =~ ^[1-9][0-9]*$ ]] || fail E_CONFIG 'STOP_TIMEOUT and LOG_KEEP must be positive integers.'
 [[ "$CONTAINER_NAME" != tensorfold-zig-r0 && "$CONTAINER_NAME" != tensorfold-zig-r1 && "$CONTAINER_NAME" != dsv41-1017-exl3-tf ]] \
   || fail E_CONFIG "$CONTAINER_NAME is a DeepSeek recipe's container on these Sparks; this script never stops it."
-for key in WORKER WORKER2 WORKER3 WORKER4 WORKER5; do
+for i in $(worker_ids); do
+  key=$(wvar WORKER "$i")
   [[ -n "${!key}" && "${!key}" =~ ^[A-Za-z0-9_.@:-]+$ ]] || fail E_CONFIG "$key must be an ssh target such as user@host (scripts/local.sh)."
 done
 warn_open_requests() {
@@ -61,8 +65,8 @@ for i in $(worker_ids); do
   elif (( rc == 124 || rc == 137 || rc == 255 )); then
     # A shorter run (TP6_RANKS=4) still lists WORKER4/WORKER5 so prepare.sh's check passes. Those
     # targets are not Sparks this start uses, so an unanswered probe must not fail the stop.
-    if [[ "${TP6_RANKS:-6}" =~ ^[1-9][0-9]*$ ]] && (( i >= TP6_RANKS )); then
-      warn W_WORKER "Rank $i ($(whost "$i")) is past TP6_RANKS=${TP6_RANKS} and did not answer; not counted."
+    if [[ "${TP6_RANKS:-6}" =~ ^[1-9][0-9]*$ ]] && (( i >= ${TP6_RANKS:-6} )); then
+      warn W_WORKER "Rank $i ($(whost "$i")) is past TP6_RANKS=${TP6_RANKS:-6} and did not answer; not counted."
     else
       dead[i]=1; warn W_WORKER "Rank $i's Spark $(whost "$i") gave no answer within $REMOTE_TIMEOUT s (ssh/docker); it is skipped."
     fi
@@ -161,7 +165,7 @@ left=''
 for i in $(worker_ids); do
   # Spare slots of a shorter run are not Sparks this recipe started. Skip them before the probe,
   # or an unanswered dummy (WORKER4/WORKER5 at TP4) fails the stop that just cleared the real ranks.
-  [[ "${TP6_RANKS:-6}" =~ ^[1-9][0-9]*$ ]] && (( i >= TP6_RANKS )) && continue
+  [[ "${TP6_RANKS:-6}" =~ ^[1-9][0-9]*$ ]] && (( i >= ${TP6_RANKS:-6} )) && continue
   (( dead[i] )) && continue
   if (( ${foreign[i]:-0} )); then   # another recipe's container of the same name: only this recipe's label counts
     ids=$(wssh_n "$i" sh -c "docker ps -aq --filter label=tf.recipe=glm53-nvfp4" 2>/dev/null) \
